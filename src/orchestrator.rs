@@ -1,0 +1,756 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::sleep,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+use crate::{
+    agent::AgentRunner,
+    config::ServiceConfig,
+    domain::{
+        Issue, LiveSession, RetryEntry, RetrySnapshot, RunningEntry, RunningSnapshot,
+        RuntimeSnapshot, RuntimeState, StopDirective, StopReason,
+    },
+    error::{AppError, AppResult},
+    tracker::{DynTrackerClient, build_tracker_client, map_issues_by_id, sort_issues_for_dispatch},
+    workflow::{load_workflow, watch_workflow},
+    workspace::WorkspaceManager,
+};
+
+enum OrchestratorEvent {
+    WorkerFinished {
+        issue_id: String,
+        issue_identifier: String,
+        result: AppResult<WorkerOutcome>,
+    },
+    WorkflowChanged,
+    RefreshRequested,
+}
+
+#[derive(Debug)]
+pub enum WorkerOutcome {
+    Completed,
+    RetryableFailure(String),
+    Cancelled {
+        cleanup_workspace: bool,
+        reason: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct Orchestrator {
+    inner: Arc<OrchestratorInner>,
+}
+
+struct OrchestratorInner {
+    config: Arc<Mutex<Arc<ServiceConfig>>>,
+    tracker: Arc<Mutex<DynTrackerClient>>,
+    workspace_manager: Arc<Mutex<WorkspaceManager>>,
+    state: Arc<Mutex<RuntimeState>>,
+    events_tx: mpsc::UnboundedSender<OrchestratorEvent>,
+    events_rx: Mutex<mpsc::UnboundedReceiver<OrchestratorEvent>>,
+}
+
+impl Orchestrator {
+    pub async fn new(config: ServiceConfig) -> AppResult<Self> {
+        config.validate_dispatch()?;
+        let tracker = build_tracker_client(&config.tracker)?;
+        let workspace_manager =
+            WorkspaceManager::new(config.workspace.root.clone(), config.hooks.clone());
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+
+        Ok(Self {
+            inner: Arc::new(OrchestratorInner {
+                config: Arc::new(Mutex::new(Arc::new(config.clone()))),
+                tracker: Arc::new(Mutex::new(tracker)),
+                workspace_manager: Arc::new(Mutex::new(workspace_manager)),
+                state: Arc::new(Mutex::new(RuntimeState {
+                    poll_interval: config.polling.interval,
+                    max_concurrent_agents: config.agent.max_concurrent_agents,
+                    ..RuntimeState::default()
+                })),
+                events_tx,
+                events_rx: Mutex::new(events_rx),
+            }),
+        })
+    }
+
+    pub async fn run(&self) -> AppResult<()> {
+        self.start_workflow_watch().await?;
+        self.start_retry_loop();
+        self.start_refresh_trigger();
+        self.start_terminal_cleanup().await;
+
+        self.tick().await;
+
+        loop {
+            let interval = {
+                let config = self.inner.config.lock().await.clone();
+                config.polling.interval
+            };
+            tokio::select! {
+                _ = sleep(interval) => {
+                    self.tick().await;
+                }
+                event = async {
+                    let mut rx = self.inner.events_rx.lock().await;
+                    rx.recv().await
+                } => {
+                    if let Some(event) = event {
+                        self.handle_event(event).await;
+                    }
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    if signal.is_ok() {
+                        info!("signal=ctrl_c outcome=shutting_down");
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn request_refresh(&self) {
+        let _ = self
+            .inner
+            .events_tx
+            .send(OrchestratorEvent::RefreshRequested);
+    }
+
+    pub async fn snapshot(&self) -> RuntimeSnapshot {
+        let state = self.inner.state.lock().await;
+        let mut running = Vec::new();
+        let now = Instant::now();
+
+        for entry in state.running.values() {
+            let session = entry.live_session.lock().await.clone();
+            running.push(RunningSnapshot {
+                issue_id: entry.issue.id.clone(),
+                issue_identifier: entry.issue.identifier.clone(),
+                state: entry.issue.state.clone(),
+                session_id: session.session_id,
+                turn_count: session.turn_count,
+                last_event: session.last_codex_event,
+                last_message: session.last_codex_message,
+                started_at: entry.started_at,
+                last_event_at: session.last_codex_timestamp,
+                tokens: crate::domain::TokenUsage {
+                    input_tokens: session.codex_input_tokens,
+                    output_tokens: session.codex_output_tokens,
+                    total_tokens: session.codex_total_tokens,
+                },
+            });
+        }
+
+        let retrying = state
+            .retry_attempts
+            .values()
+            .map(|entry| RetrySnapshot {
+                issue_id: entry.issue_id.clone(),
+                issue_identifier: entry.identifier.clone(),
+                attempt: entry.attempt,
+                error: entry.error.clone(),
+            })
+            .collect::<Vec<_>>();
+
+        let active_runtime = state
+            .running
+            .values()
+            .map(|entry| now.duration_since(entry.started_monotonic).as_secs_f64())
+            .sum::<f64>();
+
+        RuntimeSnapshot {
+            running,
+            retrying,
+            codex_totals: crate::domain::TokenUsageWithRuntime {
+                input_tokens: state.codex_totals.input_tokens,
+                output_tokens: state.codex_totals.output_tokens,
+                total_tokens: state.codex_totals.total_tokens,
+                seconds_running: state.codex_totals.seconds_running + active_runtime,
+            },
+            rate_limits: state.codex_rate_limits.clone(),
+        }
+    }
+
+    async fn handle_event(&self, event: OrchestratorEvent) {
+        match event {
+            OrchestratorEvent::WorkerFinished {
+                issue_id,
+                issue_identifier,
+                result,
+            } => {
+                self.finish_worker(issue_id, issue_identifier, result).await;
+            }
+            OrchestratorEvent::WorkflowChanged => {
+                if let Err(error) = self.reload_workflow().await {
+                    error!(error = %error, "workflow_reload outcome=failed");
+                }
+            }
+            OrchestratorEvent::RefreshRequested => self.tick().await,
+        }
+    }
+
+    async fn start_workflow_watch(&self) -> AppResult<()> {
+        let workflow_path = self.inner.config.lock().await.workflow_path.clone();
+        let mut rx = watch_workflow(workflow_path)?;
+        let tx = self.inner.events_tx.clone();
+        tokio::spawn(async move {
+            while rx.recv().await.is_some() {
+                let _ = tx.send(OrchestratorEvent::WorkflowChanged);
+            }
+        });
+        Ok(())
+    }
+
+    fn start_retry_loop(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_millis(250)).await;
+                let due_ids = {
+                    let state = this.inner.state.lock().await;
+                    let now = Instant::now();
+                    state
+                        .retry_attempts
+                        .iter()
+                        .filter_map(|(issue_id, entry)| {
+                            (entry.due_at <= now).then_some(issue_id.clone())
+                        })
+                        .collect::<Vec<_>>()
+                };
+
+                if due_ids.is_empty() {
+                    continue;
+                }
+
+                for issue_id in due_ids {
+                    let retry = {
+                        let mut state = this.inner.state.lock().await;
+                        state.retry_attempts.remove(&issue_id)
+                    };
+
+                    if let Some(retry) = retry {
+                        this.try_dispatch_retry(retry).await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_refresh_trigger(&self) {
+        let tx = self.inner.events_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(OrchestratorEvent::RefreshRequested);
+        });
+    }
+
+    async fn start_terminal_cleanup(&self) {
+        let (tracker, workspace, terminal_states) = {
+            let tracker = self.inner.tracker.lock().await.clone();
+            let config = self.inner.config.lock().await.clone();
+            let workspace = self.inner.workspace_manager.lock().await.clone();
+            (tracker, workspace, config.tracker.terminal_states.clone())
+        };
+        match tracker.fetch_issues_by_states(&terminal_states).await {
+            Ok(issues) => {
+                for issue in issues {
+                    if let Err(error) = workspace.cleanup_terminal(&issue.identifier).await {
+                        warn!(error = %error, issue_identifier = %issue.identifier, "startup_cleanup outcome=failed");
+                    }
+                }
+            }
+            Err(error) => warn!(error = %error, "startup_cleanup outcome=skipped"),
+        }
+    }
+
+    async fn reload_workflow(&self) -> AppResult<()> {
+        let current = self.inner.config.lock().await.clone();
+        let definition = load_workflow(&current.workflow_path)?;
+        let updated = ServiceConfig::from_workflow(current.workflow_path.clone(), definition)?;
+        updated.validate_dispatch()?;
+        let tracker = build_tracker_client(&updated.tracker)?;
+        let workspace_manager =
+            WorkspaceManager::new(updated.workspace.root.clone(), updated.hooks.clone());
+
+        *self.inner.config.lock().await = Arc::new(updated.clone());
+        *self.inner.tracker.lock().await = tracker;
+        *self.inner.workspace_manager.lock().await = workspace_manager;
+
+        let mut state = self.inner.state.lock().await;
+        state.poll_interval = updated.polling.interval;
+        state.max_concurrent_agents = updated.agent.max_concurrent_agents;
+        Ok(())
+    }
+
+    async fn tick(&self) {
+        self.reconcile_running().await;
+
+        let config = self.inner.config.lock().await.clone();
+        if let Err(error) = config.validate_dispatch() {
+            error!(error = %error, "dispatch_validation outcome=failed");
+            return;
+        }
+
+        let tracker = self.inner.tracker.lock().await.clone();
+        let mut issues = match tracker.fetch_candidate_issues().await {
+            Ok(issues) => issues,
+            Err(error) => {
+                error!(error = %error, "tracker_fetch outcome=failed");
+                return;
+            }
+        };
+        sort_issues_for_dispatch(&mut issues);
+
+        for issue in issues {
+            if !self.can_dispatch(&issue, None).await {
+                continue;
+            }
+            if let Err(error) = self.dispatch_issue(issue, None).await {
+                error!(error = %error, "dispatch outcome=failed");
+            }
+        }
+    }
+
+    async fn try_dispatch_retry(&self, retry: RetryEntry) {
+        let tracker = self.inner.tracker.lock().await.clone();
+        let issues = match tracker.fetch_candidate_issues().await {
+            Ok(issues) => issues,
+            Err(error) => {
+                error!(error = %error, "retry_fetch outcome=failed");
+                self.schedule_retry(
+                    retry.issue_id,
+                    retry.identifier,
+                    retry.attempt,
+                    Some(error.to_string()),
+                )
+                .await;
+                return;
+            }
+        };
+        let mut by_id = map_issues_by_id(issues);
+        let Some(issue) = by_id.remove(&retry.issue_id) else {
+            let mut state = self.inner.state.lock().await;
+            state.claimed.remove(&retry.issue_id);
+            return;
+        };
+
+        if self.can_dispatch(&issue, Some(retry.attempt)).await {
+            if let Err(error) = self.dispatch_issue(issue, Some(retry.attempt)).await {
+                error!(error = %error, "retry_dispatch outcome=failed");
+            }
+        } else {
+            self.schedule_retry(
+                retry.issue_id,
+                retry.identifier,
+                retry.attempt,
+                Some("no available orchestrator slots".to_string()),
+            )
+            .await;
+        }
+    }
+
+    async fn dispatch_issue(&self, issue: Issue, attempt: Option<u32>) -> AppResult<()> {
+        let config = self.inner.config.lock().await.clone();
+        let workspace_manager = self.inner.workspace_manager.lock().await.clone();
+        let tracker = self.inner.tracker.lock().await.clone();
+        let workspace = workspace_manager.prepare(&issue).await?;
+        workspace_manager.before_run(&workspace).await?;
+        let runner = AgentRunner::new(tracker);
+        let live_session = Arc::new(Mutex::new(LiveSession::default()));
+        let cancellation = CancellationToken::new();
+        let stop_directive = Arc::new(Mutex::new(None));
+        let tx = self.inner.events_tx.clone();
+        let issue_id = issue.id.clone();
+        let issue_identifier = issue.identifier.clone();
+        let workspace_path = workspace.path.clone();
+        let issue_for_worker = issue.clone();
+        let workspace_manager_for_worker = workspace_manager.clone();
+        let live_session_for_worker = live_session.clone();
+        let cancellation_for_worker = cancellation.clone();
+        let stop_directive_for_worker = stop_directive.clone();
+
+        let worker_handle = tokio::spawn(async move {
+            let result = runner
+                .run_attempt(
+                    config.clone(),
+                    issue_for_worker.clone(),
+                    attempt,
+                    &workspace_path,
+                    live_session_for_worker.clone(),
+                    cancellation_for_worker.clone(),
+                )
+                .await;
+
+            workspace_manager_for_worker.after_run(&workspace).await;
+
+            let outcome = match result {
+                Ok(()) => Ok(WorkerOutcome::Completed),
+                Err(AppError::TurnCancelled(message)) if cancellation_for_worker.is_cancelled() => {
+                    let directive =
+                        stop_directive_for_worker
+                            .lock()
+                            .await
+                            .clone()
+                            .unwrap_or(StopDirective {
+                                cleanup_workspace: false,
+                                reason: StopReason::Inactive,
+                            });
+                    Ok(WorkerOutcome::Cancelled {
+                        cleanup_workspace: directive.cleanup_workspace,
+                        reason: format!("{:?}:{message}", directive.reason),
+                    })
+                }
+                Err(error) => Ok(WorkerOutcome::RetryableFailure(error.to_string())),
+            };
+
+            let _ = tx.send(OrchestratorEvent::WorkerFinished {
+                issue_id,
+                issue_identifier,
+                result: outcome,
+            });
+        });
+
+        let mut state = self.inner.state.lock().await;
+        state.claimed.insert(issue.id.clone());
+        state.retry_attempts.remove(&issue.id);
+        state.running.insert(
+            issue.id.clone(),
+            RunningEntry {
+                issue,
+                retry_attempt: attempt,
+                started_at: time::OffsetDateTime::now_utc(),
+                started_monotonic: Instant::now(),
+                live_session,
+                cancellation,
+                stop_directive,
+                worker_handle,
+            },
+        );
+        Ok(())
+    }
+
+    async fn finish_worker(
+        &self,
+        issue_id: String,
+        issue_identifier: String,
+        result: AppResult<WorkerOutcome>,
+    ) {
+        let (entry, outcome) = {
+            let mut state = self.inner.state.lock().await;
+            let entry = state.running.remove(&issue_id);
+            (entry, result)
+        };
+
+        let Some(entry) = entry else {
+            return;
+        };
+
+        let live_session = entry.live_session.lock().await.clone();
+        let runtime = entry.started_monotonic.elapsed().as_secs_f64();
+
+        {
+            let mut state = self.inner.state.lock().await;
+            state.codex_totals.input_tokens += live_session.codex_input_tokens;
+            state.codex_totals.output_tokens += live_session.codex_output_tokens;
+            state.codex_totals.total_tokens += live_session.codex_total_tokens;
+            state.codex_totals.seconds_running += runtime;
+            state.completed.insert(issue_id.clone());
+        }
+
+        match outcome {
+            Ok(WorkerOutcome::Completed) => {
+                info!(issue_id = %issue_id, issue_identifier = %issue_identifier, "worker outcome=completed");
+                self.schedule_retry(issue_id, issue_identifier, 1, None)
+                    .await;
+            }
+            Ok(WorkerOutcome::RetryableFailure(error)) => {
+                warn!(issue_id = %issue_id, issue_identifier = %issue_identifier, error = %error, "worker outcome=retrying");
+                let next_attempt = entry.retry_attempt.unwrap_or(0) + 1;
+                self.schedule_retry(issue_id, issue_identifier, next_attempt, Some(error))
+                    .await;
+            }
+            Ok(WorkerOutcome::Cancelled {
+                cleanup_workspace,
+                reason,
+            }) => {
+                info!(issue_id = %issue_id, issue_identifier = %issue_identifier, reason = %reason, "worker outcome=cancelled");
+                if cleanup_workspace {
+                    let workspace = self.inner.workspace_manager.lock().await.clone();
+                    if let Err(error) = workspace.cleanup_terminal(&issue_identifier).await {
+                        warn!(error = %error, issue_identifier = %issue_identifier, "workspace_cleanup outcome=failed");
+                    }
+                }
+                let mut state = self.inner.state.lock().await;
+                state.claimed.remove(&issue_id);
+            }
+            Err(error) => {
+                warn!(issue_id = %issue_id, issue_identifier = %issue_identifier, error = %error, "worker outcome=retrying");
+                let next_attempt = entry.retry_attempt.unwrap_or(0) + 1;
+                self.schedule_retry(
+                    issue_id,
+                    issue_identifier,
+                    next_attempt,
+                    Some(error.to_string()),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn reconcile_running(&self) {
+        self.reconcile_stalled().await;
+
+        let running_ids = {
+            let state = self.inner.state.lock().await;
+            state.running.keys().cloned().collect::<Vec<_>>()
+        };
+        if running_ids.is_empty() {
+            return;
+        }
+
+        let tracker = self.inner.tracker.lock().await.clone();
+        let refreshed = match tracker.fetch_issue_states_by_ids(&running_ids).await {
+            Ok(issues) => issues,
+            Err(error) => {
+                warn!(error = %error, "reconcile_refresh outcome=failed");
+                return;
+            }
+        };
+        let by_id = map_issues_by_id(refreshed);
+        let config = self.inner.config.lock().await.clone();
+        let active = config.active_states_normalized();
+        let terminal = config.terminal_states_normalized();
+
+        for issue_id in running_ids {
+            let Some(issue) = by_id.get(&issue_id).cloned() else {
+                continue;
+            };
+            let state_name = issue.normalized_state();
+            if terminal.contains(&state_name) {
+                self.stop_issue(&issue_id, issue, true, StopReason::Terminal)
+                    .await;
+            } else if active.contains(&state_name) {
+                if let Some(entry) = self.inner.state.lock().await.running.get_mut(&issue_id) {
+                    entry.issue = issue;
+                }
+            } else {
+                self.stop_issue(&issue_id, issue, false, StopReason::Inactive)
+                    .await;
+            }
+        }
+    }
+
+    async fn reconcile_stalled(&self) {
+        let config = self.inner.config.lock().await.clone();
+        if config.codex.stall_timeout <= 0 {
+            return;
+        }
+
+        let running_ids = {
+            let state = self.inner.state.lock().await;
+            state.running.keys().cloned().collect::<Vec<_>>()
+        };
+
+        for issue_id in running_ids {
+            let entry = {
+                let state = self.inner.state.lock().await;
+                state.running.get(&issue_id).map(|entry| {
+                    (
+                        entry.issue.clone(),
+                        entry.started_monotonic,
+                        entry.live_session.clone(),
+                    )
+                })
+            };
+            let Some((issue, started_monotonic, live_session)) = entry else {
+                continue;
+            };
+            let session = live_session.lock().await.clone();
+            let elapsed = if let Some(last_timestamp) = session.last_codex_timestamp {
+                (time::OffsetDateTime::now_utc() - last_timestamp)
+                    .whole_milliseconds()
+                    .max(0) as u64
+            } else {
+                started_monotonic.elapsed().as_millis() as u64
+            };
+            if elapsed > config.codex.stall_timeout as u64 {
+                self.stop_issue(&issue_id, issue, false, StopReason::Stalled)
+                    .await;
+            }
+        }
+    }
+
+    async fn stop_issue(
+        &self,
+        issue_id: &str,
+        updated_issue: Issue,
+        cleanup_workspace: bool,
+        reason: StopReason,
+    ) {
+        let running = {
+            let mut state = self.inner.state.lock().await;
+            state.running.get_mut(issue_id).map(|entry| {
+                entry.issue = updated_issue;
+                (
+                    entry.cancellation.clone(),
+                    entry.stop_directive.clone(),
+                    entry.issue.identifier.clone(),
+                )
+            })
+        };
+
+        if let Some((cancellation, stop_directive, issue_identifier)) = running {
+            *stop_directive.lock().await = Some(StopDirective {
+                cleanup_workspace,
+                reason,
+            });
+            cancellation.cancel();
+            info!(issue_id = %issue_id, issue_identifier = %issue_identifier, "worker outcome=stopping");
+        }
+    }
+
+    async fn can_dispatch(&self, issue: &Issue, attempt: Option<u32>) -> bool {
+        let config = self.inner.config.lock().await.clone();
+        let active = config.active_states_normalized();
+        let terminal = config.terminal_states_normalized();
+        let normalized_state = issue.normalized_state();
+
+        if terminal.contains(&normalized_state) || !active.contains(&normalized_state) {
+            return false;
+        }
+
+        if normalized_state == "todo"
+            && issue.blocked_by.iter().any(|blocker| {
+                blocker
+                    .state
+                    .as_deref()
+                    .map(|state| !terminal.contains(&state.to_ascii_lowercase()))
+                    .unwrap_or(false)
+            })
+        {
+            return false;
+        }
+
+        let state = self.inner.state.lock().await;
+        if state.running.contains_key(&issue.id) {
+            return false;
+        }
+
+        if attempt.is_none() && state.claimed.contains(&issue.id) {
+            return false;
+        }
+
+        if state.running.len() >= config.agent.max_concurrent_agents {
+            return false;
+        }
+
+        let per_state_limit = config
+            .agent
+            .max_concurrent_agents_by_state
+            .get(&normalized_state)
+            .copied()
+            .unwrap_or(config.agent.max_concurrent_agents);
+
+        let state_running = state
+            .running
+            .values()
+            .filter(|entry| entry.issue.normalized_state() == normalized_state)
+            .count();
+        state_running < per_state_limit
+    }
+
+    async fn schedule_retry(
+        &self,
+        issue_id: String,
+        identifier: String,
+        attempt: u32,
+        error: Option<String>,
+    ) {
+        let delay = if error.is_none() {
+            Duration::from_millis(1000)
+        } else {
+            let config = self.inner.config.lock().await.clone();
+            let backoff = 10_000u64.saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1)));
+            Duration::from_millis(backoff.min(config.agent.max_retry_backoff.as_millis() as u64))
+        };
+
+        let mut state = self.inner.state.lock().await;
+        state.claimed.insert(issue_id.clone());
+        state.retry_attempts.insert(
+            issue_id.clone(),
+            RetryEntry {
+                issue_id,
+                identifier,
+                attempt,
+                due_at: Instant::now() + delay,
+                error,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, path::PathBuf};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn continuation_retry_uses_short_delay() {
+        let config = ServiceConfig {
+            workflow_path: PathBuf::from("WORKFLOW.md"),
+            tracker: crate::config::TrackerConfig {
+                kind: "linear".to_string(),
+                endpoint: "http://localhost".to_string(),
+                api_key: Some("token".to_string()),
+                project_slug: Some("demo".to_string()),
+                active_states: vec!["Todo".to_string()],
+                terminal_states: vec!["Done".to_string()],
+            },
+            polling: crate::config::PollingConfig {
+                interval: Duration::from_secs(1),
+            },
+            workspace: crate::config::WorkspaceConfig {
+                root: tempfile::tempdir().unwrap().keep(),
+            },
+            hooks: crate::config::HooksConfig {
+                after_create: None,
+                before_run: None,
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+            agent: crate::config::AgentConfig {
+                max_concurrent_agents: 1,
+                max_retry_backoff: Duration::from_secs(30),
+                max_turns: 1,
+                max_concurrent_agents_by_state: HashMap::new().into_iter().collect(),
+            },
+            codex: crate::config::CodexConfig {
+                command: "true".to_string(),
+                approval_policy: None,
+                thread_sandbox: None,
+                turn_sandbox_policy: None,
+                turn_timeout: Duration::from_secs(1),
+                read_timeout: Duration::from_secs(1),
+                stall_timeout: 1000,
+            },
+            prompt_template: "Hi".to_string(),
+        };
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+        orchestrator
+            .schedule_retry("1".to_string(), "ABC-1".to_string(), 1, None)
+            .await;
+        let state = orchestrator.inner.state.lock().await;
+        let retry = state.retry_attempts.get("1").unwrap();
+        assert!(retry.due_at <= Instant::now() + Duration::from_secs(2));
+    }
+}

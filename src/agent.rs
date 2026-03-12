@@ -1,0 +1,519 @@
+use std::{path::Path, process::Stdio, sync::Arc};
+
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+    sync::Mutex,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+use crate::{
+    config::ServiceConfig,
+    domain::{Issue, LiveSession},
+    error::{AppError, AppResult},
+    tracker::DynTrackerClient,
+    workflow::render_prompt,
+};
+
+#[derive(Clone)]
+pub struct AgentRunner {
+    tracker: DynTrackerClient,
+}
+
+impl AgentRunner {
+    pub fn new(tracker: DynTrackerClient) -> Self {
+        Self { tracker }
+    }
+
+    pub async fn run_attempt(
+        &self,
+        config: Arc<ServiceConfig>,
+        issue: Issue,
+        attempt: Option<u32>,
+        workspace_path: &Path,
+        live_session: Arc<Mutex<LiveSession>>,
+        cancellation: CancellationToken,
+    ) -> AppResult<()> {
+        if !workspace_path.is_absolute() {
+            return Err(AppError::InvalidWorkspaceCwd);
+        }
+
+        let initial_prompt = if config.prompt_template.trim().is_empty() {
+            "You are working on an issue from Linear.".to_string()
+        } else {
+            render_prompt(&config.prompt_template, &issue, attempt)?
+        };
+
+        let mut child = spawn_codex(&config, workspace_path)?;
+        {
+            let mut session = live_session.lock().await;
+            session.codex_app_server_pid = child.id();
+        }
+        let stdout = child.stdout.take().ok_or(AppError::PortExit)?;
+        let stderr = child.stderr.take().ok_or(AppError::PortExit)?;
+        tokio::spawn(log_stderr(stderr));
+        let mut reader = BufReader::new(stdout).lines();
+        let stdin = child.stdin.take().ok_or(AppError::PortExit)?;
+        let mut writer = stdin;
+
+        send_json_line(
+            &mut writer,
+            &json!({
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": { "name": "concerto", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": {}
+                }
+            }),
+        )
+        .await?;
+        wait_for_response(
+            &mut reader,
+            &mut child,
+            &config,
+            live_session.clone(),
+            &cancellation,
+            1,
+        )
+        .await?;
+
+        send_json_line(
+            &mut writer,
+            &json!({ "method": "initialized", "params": {} }),
+        )
+        .await?;
+
+        send_json_line(
+            &mut writer,
+            &json!({
+                "id": 2,
+                "method": "thread/start",
+                "params": {
+                    "approvalPolicy": config.codex.approval_policy,
+                    "sandbox": config.codex.thread_sandbox,
+                    "cwd": workspace_path,
+                }
+            }),
+        )
+        .await?;
+        let thread_response = wait_for_response(
+            &mut reader,
+            &mut child,
+            &config,
+            live_session.clone(),
+            &cancellation,
+            2,
+        )
+        .await?;
+        let thread_id = thread_response
+            .get("result")
+            .and_then(|value| value.get("thread"))
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::ResponseError(thread_response.to_string()))?
+            .to_string();
+
+        {
+            let mut session = live_session.lock().await;
+            session.thread_id = Some(thread_id.clone());
+        }
+
+        let active_states = config.active_states_normalized();
+        let terminal_states = config.terminal_states_normalized();
+        let continuation_prompt =
+            "Continue working in the existing thread. Do not repeat the original task prompt.";
+
+        let mut turn_index = 0u32;
+        let mut next_input = initial_prompt;
+
+        loop {
+            turn_index += 1;
+            send_json_line(
+                &mut writer,
+                &json!({
+                    "id": 1000 + turn_index,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": thread_id,
+                        "input": [{ "type": "text", "text": next_input }],
+                        "cwd": workspace_path,
+                        "title": format!("{}: {}", issue.identifier, issue.title),
+                        "approvalPolicy": config.codex.approval_policy,
+                        "sandboxPolicy": config.codex.turn_sandbox_policy.as_ref().map(|kind| json!({ "type": kind })),
+                    }
+                }),
+            )
+            .await?;
+
+            let start_response = wait_for_response(
+                &mut reader,
+                &mut child,
+                &config,
+                live_session.clone(),
+                &cancellation,
+                1000 + turn_index,
+            )
+            .await?;
+
+            let turn_id = start_response
+                .get("result")
+                .and_then(|value| value.get("turn"))
+                .and_then(|value| value.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ResponseError(start_response.to_string()))?
+                .to_string();
+
+            {
+                let mut session = live_session.lock().await;
+                session.turn_id = Some(turn_id.clone());
+                session.session_id = Some(format!("{thread_id}-{turn_id}"));
+                session.turn_count = turn_index;
+            }
+
+            let turn_finished = stream_turn(
+                &mut reader,
+                &mut writer,
+                &mut child,
+                &config,
+                live_session.clone(),
+                &cancellation,
+            )
+            .await?;
+            if !turn_finished {
+                return Err(AppError::PortExit);
+            }
+
+            if turn_index >= config.agent.max_turns {
+                break;
+            }
+
+            let refreshed = self
+                .tracker
+                .fetch_issue_states_by_ids(std::slice::from_ref(&issue.id))
+                .await?;
+            let Some(current) = refreshed.into_iter().next() else {
+                break;
+            };
+            let state = current.normalized_state();
+            if terminal_states.contains(&state) || !active_states.contains(&state) {
+                break;
+            }
+
+            next_input = continuation_prompt.to_string();
+        }
+
+        shutdown_child(&mut child, &cancellation).await?;
+        Ok(())
+    }
+}
+
+fn spawn_codex(config: &ServiceConfig, workspace_path: &Path) -> AppResult<Child> {
+    let mut command = Command::new("bash");
+    command
+        .arg("-lc")
+        .arg(&config.codex.command)
+        .current_dir(workspace_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            AppError::CodexNotFound
+        } else {
+            AppError::Io(error)
+        }
+    })
+}
+
+async fn log_stderr(stderr: tokio::process::ChildStderr) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        debug!(stderr = %line, "codex_stderr");
+    }
+}
+
+async fn send_json_line<W>(writer: &mut W, payload: &Value) -> AppResult<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let line = serde_json::to_vec(payload)?;
+    writer.write_all(&line).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn wait_for_response(
+    reader: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    child: &mut Child,
+    config: &ServiceConfig,
+    live_session: Arc<Mutex<LiveSession>>,
+    cancellation: &CancellationToken,
+    request_id: u32,
+) -> AppResult<Value> {
+    loop {
+        let next_line = timeout(
+            config.codex.read_timeout,
+            next_protocol_line(reader, child, cancellation),
+        )
+        .await
+        .map_err(|_| AppError::ResponseTimeout)??;
+
+        let payload: Value = serde_json::from_str(&next_line)
+            .map_err(|error| AppError::ResponseError(error.to_string()))?;
+        process_async_message(&payload, live_session.clone()).await?;
+
+        if payload.get("id").and_then(Value::as_u64) == Some(request_id as u64) {
+            if payload.get("error").is_some() {
+                return Err(AppError::ResponseError(payload.to_string()));
+            }
+            return Ok(payload);
+        }
+    }
+}
+
+async fn stream_turn<W>(
+    reader: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    writer: &mut W,
+    child: &mut Child,
+    config: &ServiceConfig,
+    live_session: Arc<Mutex<LiveSession>>,
+    cancellation: &CancellationToken,
+) -> AppResult<bool>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    loop {
+        let next_line = timeout(
+            config.codex.turn_timeout,
+            next_protocol_line(reader, child, cancellation),
+        )
+        .await
+        .map_err(|_| AppError::TurnTimeout)??;
+        let payload: Value = serde_json::from_str(&next_line)
+            .map_err(|error| AppError::ResponseError(error.to_string()))?;
+        process_async_message(&payload, live_session.clone()).await?;
+
+        if let Some(method) = payload.get("method").and_then(Value::as_str) {
+            match method {
+                "turn/completed" => return Ok(true),
+                "turn/failed" => {
+                    return Err(AppError::TurnFailed(
+                        payload
+                            .get("params")
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| "turn failed".to_string()),
+                    ));
+                }
+                "turn/cancelled" => {
+                    return Err(AppError::TurnCancelled(
+                        payload
+                            .get("params")
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| "turn cancelled".to_string()),
+                    ));
+                }
+                "item/tool/requestUserInput" => return Err(AppError::TurnInputRequired),
+                "item/tool/call" => {
+                    auto_reply_to_tool_call(writer, &payload).await?;
+                }
+                "item/tool/requestApproval" => {
+                    auto_approve(writer, &payload).await?;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn process_async_message(
+    payload: &Value,
+    live_session: Arc<Mutex<LiveSession>>,
+) -> AppResult<()> {
+    let mut session = live_session.lock().await;
+    if let Some(method) = payload.get("method").and_then(Value::as_str) {
+        session.last_codex_event = Some(method.to_string());
+        session.last_codex_timestamp = Some(OffsetDateTime::now_utc());
+        session.last_codex_message = payload
+            .get("params")
+            .and_then(|params| params.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        if let Some(rate_limits) = payload
+            .get("params")
+            .and_then(|params| params.get("rateLimits"))
+            .cloned()
+        {
+            session.last_codex_message = Some(rate_limits.to_string());
+        }
+
+        if let Some(usage) = extract_absolute_usage(payload) {
+            let delta_input = usage
+                .input_tokens
+                .saturating_sub(session.last_reported_input_tokens);
+            let delta_output = usage
+                .output_tokens
+                .saturating_sub(session.last_reported_output_tokens);
+            let delta_total = usage
+                .total_tokens
+                .saturating_sub(session.last_reported_total_tokens);
+            session.codex_input_tokens += delta_input;
+            session.codex_output_tokens += delta_output;
+            session.codex_total_tokens += delta_total;
+            session.last_reported_input_tokens = usage.input_tokens;
+            session.last_reported_output_tokens = usage.output_tokens;
+            session.last_reported_total_tokens = usage.total_tokens;
+        }
+    }
+    Ok(())
+}
+
+async fn auto_approve<W>(writer: &mut W, payload: &Value) -> AppResult<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let approval_id = payload
+        .get("id")
+        .cloned()
+        .or_else(|| {
+            payload
+                .get("params")
+                .and_then(|params| params.get("id"))
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+    send_json_line(
+        writer,
+        &json!({ "id": approval_id, "result": { "approved": true } }),
+    )
+    .await
+}
+
+async fn auto_reply_to_tool_call<W>(writer: &mut W, payload: &Value) -> AppResult<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let tool_id = payload
+        .get("id")
+        .cloned()
+        .or_else(|| {
+            payload
+                .get("params")
+                .and_then(|params| params.get("id"))
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+    send_json_line(
+        writer,
+        &json!({
+            "id": tool_id,
+            "result": {
+                "success": false,
+                "error": "unsupported_tool_call"
+            }
+        }),
+    )
+    .await
+}
+
+async fn next_protocol_line(
+    reader: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    child: &mut Child,
+    cancellation: &CancellationToken,
+) -> AppResult<String> {
+    tokio::select! {
+        _ = cancellation.cancelled() => {
+            shutdown_child(child, cancellation).await?;
+            Err(AppError::TurnCancelled("cancelled_by_reconciliation".to_string()))
+        }
+        line = reader.next_line() => {
+            match line? {
+                Some(line) => Ok(line),
+                None => {
+                    let _status = child.wait().await?;
+                    Err(AppError::PortExit)
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_child(child: &mut Child, cancellation: &CancellationToken) -> AppResult<()> {
+    if cancellation.is_cancelled() {
+        let _ = child.kill().await;
+    }
+    if child.try_wait()?.is_none() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    Ok(())
+}
+
+pub fn extract_absolute_usage(payload: &Value) -> Option<crate::domain::TokenUsage> {
+    let candidates = [
+        payload
+            .get("params")
+            .and_then(|params| params.get("total_token_usage")),
+        payload
+            .get("params")
+            .and_then(|params| params.get("usage"))
+            .filter(|_| {
+                payload.get("method").and_then(Value::as_str) == Some("thread/tokenUsage/updated")
+            }),
+    ];
+
+    if let Some(candidate) = candidates.into_iter().flatten().next() {
+        let input = candidate
+            .get("input_tokens")
+            .or_else(|| candidate.get("inputTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = candidate
+            .get("output_tokens")
+            .or_else(|| candidate.get("outputTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = candidate
+            .get("total_tokens")
+            .or_else(|| candidate.get("totalTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(input + output);
+        return Some(crate::domain::TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: total,
+        });
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn extracts_absolute_usage_without_double_counting_inputs() {
+        let usage = extract_absolute_usage(&json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                    "total_tokens": 14
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(usage.total_tokens, 14);
+    }
+}

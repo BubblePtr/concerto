@@ -1,0 +1,450 @@
+use std::{collections::HashMap, sync::Arc};
+
+use async_trait::async_trait;
+use reqwest::Client;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use crate::{
+    config::TrackerConfig,
+    domain::{BlockerRef, Issue},
+    error::{AppError, AppResult},
+};
+
+#[async_trait]
+pub trait TrackerClient: Send + Sync {
+    async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>>;
+    async fn fetch_issues_by_states(&self, state_names: &[String]) -> AppResult<Vec<Issue>>;
+    async fn fetch_issue_states_by_ids(&self, issue_ids: &[String]) -> AppResult<Vec<Issue>>;
+}
+
+pub type DynTrackerClient = Arc<dyn TrackerClient>;
+
+pub fn build_tracker_client(config: &TrackerConfig) -> AppResult<DynTrackerClient> {
+    match config.kind.as_str() {
+        "linear" => Ok(Arc::new(LinearTrackerClient::new(config.clone())?)),
+        other => Err(AppError::UnsupportedTrackerKind(other.to_string())),
+    }
+}
+
+#[derive(Clone)]
+pub struct LinearTrackerClient {
+    config: TrackerConfig,
+    http: Client,
+}
+
+impl LinearTrackerClient {
+    pub fn new(config: TrackerConfig) -> AppResult<Self> {
+        let http = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(Self { config, http })
+    }
+
+    async fn post_query(&self, query: &str, variables: Value) -> AppResult<Value> {
+        let token = self
+            .config
+            .api_key
+            .clone()
+            .ok_or(AppError::MissingTrackerApiKey)?;
+
+        let response = self
+            .http
+            .post(&self.config.endpoint)
+            .bearer_auth(token)
+            .json(&json!({
+                "query": query,
+                "variables": variables,
+            }))
+            .send()
+            .await
+            .map_err(|error| AppError::LinearApiRequest(error.to_string()))?;
+
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(AppError::LinearApiStatus(format!("{status}: {body}")));
+        }
+
+        let payload: Value = serde_json::from_str(&body)?;
+        if let Some(errors) = payload.get("errors") {
+            return Err(AppError::LinearGraphqlErrors(errors.to_string()));
+        }
+        Ok(payload)
+    }
+
+    fn project_slug(&self) -> AppResult<&str> {
+        self.config
+            .project_slug
+            .as_deref()
+            .ok_or(AppError::MissingTrackerProjectSlug)
+    }
+}
+
+#[async_trait]
+impl TrackerClient for LinearTrackerClient {
+    async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>> {
+        let query = r#"
+query CandidateIssues($projectSlug: String!, $stateNames: [String!], $after: String) {
+  issues(
+    filter: {
+      project: { slugId: { eq: $projectSlug } }
+      state: { name: { in: $stateNames } }
+    }
+    first: 50
+    after: $after
+  ) {
+    nodes {
+      id
+      identifier
+      title
+      description
+      priority
+      url
+      branchName
+      createdAt
+      updatedAt
+      state { name }
+      labels { nodes { name } }
+      inverseRelations {
+        nodes {
+          type
+          issue {
+            id
+            identifier
+            state { name }
+          }
+        }
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+"#;
+
+        let mut after: Option<String> = None;
+        let mut issues = Vec::new();
+        loop {
+            let payload = self
+                .post_query(
+                    query,
+                    json!({
+                        "projectSlug": self.project_slug()?,
+                        "stateNames": self.config.active_states,
+                        "after": after,
+                    }),
+                )
+                .await?;
+
+            let data = payload
+                .get("data")
+                .and_then(|value| value.get("issues"))
+                .ok_or_else(|| AppError::LinearUnknownPayload(payload.to_string()))?;
+
+            let nodes = data
+                .get("nodes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::LinearUnknownPayload(data.to_string()))?;
+
+            for node in nodes {
+                issues.push(normalize_issue(node)?);
+            }
+
+            let page_info = data
+                .get("pageInfo")
+                .ok_or_else(|| AppError::LinearUnknownPayload(data.to_string()))?;
+            let has_next_page = page_info
+                .get("hasNextPage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_next_page {
+                break;
+            }
+
+            let cursor = page_info
+                .get("endCursor")
+                .and_then(Value::as_str)
+                .ok_or(AppError::LinearMissingEndCursor)?;
+            after = Some(cursor.to_string());
+        }
+
+        Ok(issues)
+    }
+
+    async fn fetch_issues_by_states(&self, state_names: &[String]) -> AppResult<Vec<Issue>> {
+        let query = r#"
+query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
+  issues(
+    filter: {
+      project: { slugId: { eq: $projectSlug } }
+      state: { name: { in: $stateNames } }
+    }
+    first: 250
+  ) {
+    nodes {
+      id
+      identifier
+      title
+      description
+      priority
+      url
+      branchName
+      createdAt
+      updatedAt
+      state { name }
+      labels { nodes { name } }
+      inverseRelations {
+        nodes {
+          type
+          issue {
+            id
+            identifier
+            state { name }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+        let payload = self
+            .post_query(
+                query,
+                json!({
+                    "projectSlug": self.project_slug()?,
+                    "stateNames": state_names,
+                }),
+            )
+            .await?;
+
+        let nodes = payload
+            .get("data")
+            .and_then(|value| value.get("issues"))
+            .and_then(|value| value.get("nodes"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| AppError::LinearUnknownPayload(payload.to_string()))?;
+
+        nodes.iter().map(normalize_issue).collect()
+    }
+
+    async fn fetch_issue_states_by_ids(&self, issue_ids: &[String]) -> AppResult<Vec<Issue>> {
+        if issue_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let query = r#"
+query IssueStatesByIds($ids: [ID!]!) {
+  issues(filter: { id: { in: $ids } }, first: 250) {
+    nodes {
+      id
+      identifier
+      title
+      description
+      priority
+      url
+      branchName
+      createdAt
+      updatedAt
+      state { name }
+      labels { nodes { name } }
+      inverseRelations {
+        nodes {
+          type
+          issue {
+            id
+            identifier
+            state { name }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+        let payload = self.post_query(query, json!({ "ids": issue_ids })).await?;
+        let nodes = payload
+            .get("data")
+            .and_then(|value| value.get("issues"))
+            .and_then(|value| value.get("nodes"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| AppError::LinearUnknownPayload(payload.to_string()))?;
+
+        nodes.iter().map(normalize_issue).collect()
+    }
+}
+
+pub fn normalize_issue(value: &Value) -> AppResult<Issue> {
+    let id = required_str(value, "id")?.to_string();
+    let identifier = required_str(value, "identifier")?.to_string();
+    let title = required_str(value, "title")?.to_string();
+    let state = value
+        .get("state")
+        .and_then(|state| state.get("name"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::LinearUnknownPayload(value.to_string()))?
+        .to_string();
+
+    let labels = value
+        .get("labels")
+        .and_then(|value| value.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| label.get("name").and_then(Value::as_str))
+                .map(|label| label.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let blocked_by = value
+        .get("inverseRelations")
+        .and_then(|value| value.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|relations| {
+            relations
+                .iter()
+                .filter(|relation| relation.get("type").and_then(Value::as_str) == Some("blocks"))
+                .map(|relation| BlockerRef {
+                    id: relation
+                        .get("issue")
+                        .and_then(|issue| issue.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    identifier: relation
+                        .get("issue")
+                        .and_then(|issue| issue.get("identifier"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    state: relation
+                        .get("issue")
+                        .and_then(|issue| issue.get("state"))
+                        .and_then(|state| state.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Ok(Issue {
+        id,
+        identifier,
+        title,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        priority: value.get("priority").and_then(Value::as_i64),
+        state,
+        branch_name: value
+            .get("branchName")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        url: value.get("url").and_then(Value::as_str).map(str::to_string),
+        labels,
+        blocked_by,
+        created_at: parse_timestamp(value.get("createdAt")),
+        updated_at: parse_timestamp(value.get("updatedAt")),
+    })
+}
+
+fn required_str<'a>(value: &'a Value, field: &str) -> AppResult<&'a str> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::LinearUnknownPayload(value.to_string()))
+}
+
+fn parse_timestamp(value: Option<&Value>) -> Option<OffsetDateTime> {
+    value.and_then(Value::as_str).and_then(|value| {
+        OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+    })
+}
+
+pub fn sort_issues_for_dispatch(issues: &mut [Issue]) {
+    issues.sort_by(|left, right| {
+        let left_priority = left.priority.unwrap_or(i64::MAX);
+        let right_priority = right.priority.unwrap_or(i64::MAX);
+        left_priority
+            .cmp(&right_priority)
+            .then_with(|| left.created_at.cmp(&right.created_at))
+            .then_with(|| left.identifier.cmp(&right.identifier))
+    });
+}
+
+pub fn map_issues_by_id(issues: Vec<Issue>) -> HashMap<String, Issue> {
+    issues
+        .into_iter()
+        .map(|issue| (issue.id.clone(), issue))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn normalizes_issue() {
+        let issue = normalize_issue(&json!({
+            "id": "1",
+            "identifier": "ABC-1",
+            "title": "Fix test",
+            "description": "body",
+            "priority": 2,
+            "url": "https://linear.app",
+            "branchName": "abc-1",
+            "createdAt": "2026-03-10T00:00:00Z",
+            "updatedAt": "2026-03-11T00:00:00Z",
+            "state": { "name": "Todo" },
+            "labels": { "nodes": [{ "name": "Bug" }] },
+            "inverseRelations": {
+                "nodes": [{
+                    "type": "blocks",
+                    "issue": { "id": "2", "identifier": "ABC-2", "state": { "name": "Todo" } }
+                }]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(issue.labels, vec!["bug"]);
+        assert_eq!(issue.blocked_by.len(), 1);
+    }
+
+    #[test]
+    fn sorts_by_priority_then_created() {
+        let mut issues = vec![
+            normalize_issue(&json!({
+                "id": "2",
+                "identifier": "ABC-2",
+                "title": "b",
+                "priority": 3,
+                "state": { "name": "Todo" },
+                "labels": { "nodes": [] },
+                "inverseRelations": { "nodes": [] },
+                "createdAt": "2026-03-12T00:00:00Z"
+            }))
+            .unwrap(),
+            normalize_issue(&json!({
+                "id": "1",
+                "identifier": "ABC-1",
+                "title": "a",
+                "priority": 1,
+                "state": { "name": "Todo" },
+                "labels": { "nodes": [] },
+                "inverseRelations": { "nodes": [] },
+                "createdAt": "2026-03-11T00:00:00Z"
+            }))
+            .unwrap(),
+        ];
+        sort_issues_for_dispatch(&mut issues);
+        assert_eq!(issues[0].identifier, "ABC-1");
+    }
+}
