@@ -266,15 +266,25 @@ query IssueStatesByIds($ids: [ID!]!) {
 }
 "#;
 
-        let payload = self.post_query(query, json!({ "ids": issue_ids })).await?;
-        let nodes = payload
-            .get("data")
-            .and_then(|value| value.get("issues"))
-            .and_then(|value| value.get("nodes"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| AppError::LinearUnknownPayload(payload.to_string()))?;
+        let mut issues = Vec::with_capacity(issue_ids.len());
+        for ids in issue_ids.chunks(250) {
+            let payload = self.post_query(query, json!({ "ids": ids })).await?;
+            let nodes = payload
+                .get("data")
+                .and_then(|value| value.get("issues"))
+                .and_then(|value| value.get("nodes"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::LinearUnknownPayload(payload.to_string()))?;
 
-        nodes.iter().map(normalize_issue).collect()
+            issues.extend(
+                nodes
+                    .iter()
+                    .map(normalize_issue)
+                    .collect::<AppResult<Vec<_>>>()?,
+            );
+        }
+
+        Ok(issues)
     }
 }
 

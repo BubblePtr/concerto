@@ -1,4 +1,9 @@
-use std::{path::Path, process::Stdio, sync::Arc};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -59,156 +64,161 @@ impl AgentRunner {
         let mut reader = BufReader::new(stdout).lines();
         let stdin = child.stdin.take().ok_or(AppError::PortExit)?;
         let mut writer = stdin;
-
-        send_json_line(
-            &mut writer,
-            &json!({
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": { "name": "concerto", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": {}
-                }
-            }),
-        )
-        .await?;
-        wait_for_response(
-            &mut reader,
-            &mut child,
-            &config,
-            live_session.clone(),
-            &cancellation,
-            1,
-        )
-        .await?;
-
-        send_json_line(
-            &mut writer,
-            &json!({ "method": "initialized", "params": {} }),
-        )
-        .await?;
-
-        send_json_line(
-            &mut writer,
-            &json!({
-                "id": 2,
-                "method": "thread/start",
-                "params": {
-                    "approvalPolicy": config.codex.approval_policy,
-                    "sandbox": config.codex.thread_sandbox,
-                    "cwd": workspace_path,
-                }
-            }),
-        )
-        .await?;
-        let thread_response = wait_for_response(
-            &mut reader,
-            &mut child,
-            &config,
-            live_session.clone(),
-            &cancellation,
-            2,
-        )
-        .await?;
-        let thread_id = thread_response
-            .get("result")
-            .and_then(|value| value.get("thread"))
-            .and_then(|value| value.get("id"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::ResponseError(thread_response.to_string()))?
-            .to_string();
-
-        {
-            let mut session = live_session.lock().await;
-            session.thread_id = Some(thread_id.clone());
-        }
-
-        let active_states = config.active_states_normalized();
-        let terminal_states = config.terminal_states_normalized();
-        let continuation_prompt =
-            "Continue working in the existing thread. Do not repeat the original task prompt.";
-
-        let mut turn_index = 0u32;
-        let mut next_input = initial_prompt;
-
-        loop {
-            turn_index += 1;
+        let attempt_result = async {
             send_json_line(
                 &mut writer,
                 &json!({
-                    "id": 1000 + turn_index,
-                    "method": "turn/start",
+                    "id": 1,
+                    "method": "initialize",
                     "params": {
-                        "threadId": thread_id,
-                        "input": [{ "type": "text", "text": next_input }],
-                        "cwd": workspace_path,
-                        "title": format!("{}: {}", issue.identifier, issue.title),
-                        "approvalPolicy": config.codex.approval_policy,
-                        "sandboxPolicy": config.codex.turn_sandbox_policy.as_ref().map(|kind| json!({ "type": kind })),
+                        "clientInfo": { "name": "concerto", "version": env!("CARGO_PKG_VERSION") },
+                        "capabilities": {}
                     }
                 }),
             )
             .await?;
-
-            let start_response = wait_for_response(
+            wait_for_response(
                 &mut reader,
                 &mut child,
                 &config,
                 live_session.clone(),
                 &cancellation,
-                1000 + turn_index,
+                1,
             )
             .await?;
 
-            let turn_id = start_response
+            send_json_line(
+                &mut writer,
+                &json!({ "method": "initialized", "params": {} }),
+            )
+            .await?;
+
+            send_json_line(
+                &mut writer,
+                &json!({
+                    "id": 2,
+                    "method": "thread/start",
+                    "params": {
+                        "approvalPolicy": config.codex.approval_policy,
+                        "sandbox": config.codex.thread_sandbox,
+                        "cwd": workspace_path,
+                    }
+                }),
+            )
+            .await?;
+            let thread_response = wait_for_response(
+                &mut reader,
+                &mut child,
+                &config,
+                live_session.clone(),
+                &cancellation,
+                2,
+            )
+            .await?;
+            let thread_id = thread_response
                 .get("result")
-                .and_then(|value| value.get("turn"))
+                .and_then(|value| value.get("thread"))
                 .and_then(|value| value.get("id"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ResponseError(start_response.to_string()))?
+                .ok_or_else(|| AppError::ResponseError(thread_response.to_string()))?
                 .to_string();
 
             {
                 let mut session = live_session.lock().await;
-                session.turn_id = Some(turn_id.clone());
-                session.session_id = Some(format!("{thread_id}-{turn_id}"));
-                session.turn_count = turn_index;
+                session.thread_id = Some(thread_id.clone());
             }
 
-            let turn_finished = stream_turn(
-                &mut reader,
-                &mut writer,
-                &mut child,
-                &config,
-                live_session.clone(),
-                &cancellation,
-            )
-            .await?;
-            if !turn_finished {
-                return Err(AppError::PortExit);
-            }
+            let active_states = config.active_states_normalized();
+            let terminal_states = config.terminal_states_normalized();
+            let continuation_prompt =
+                "Continue working in the existing thread. Do not repeat the original task prompt.";
 
-            if turn_index >= config.agent.max_turns {
-                break;
-            }
+            let mut turn_index = 0u32;
+            let mut next_input = initial_prompt;
 
-            let refreshed = self
-                .tracker
-                .fetch_issue_states_by_ids(std::slice::from_ref(&issue.id))
+            loop {
+                turn_index += 1;
+                send_json_line(
+                    &mut writer,
+                    &json!({
+                        "id": 1000 + turn_index,
+                        "method": "turn/start",
+                        "params": {
+                            "threadId": thread_id,
+                            "input": [{ "type": "text", "text": next_input }],
+                            "cwd": workspace_path,
+                            "title": format!("{}: {}", issue.identifier, issue.title),
+                            "approvalPolicy": config.codex.approval_policy,
+                            "sandboxPolicy": config.codex.turn_sandbox_policy.as_ref().map(|kind| json!({ "type": kind })),
+                        }
+                    }),
+                )
                 .await?;
-            let Some(current) = refreshed.into_iter().next() else {
-                break;
-            };
-            let state = current.normalized_state();
-            if terminal_states.contains(&state) || !active_states.contains(&state) {
-                break;
+
+                let start_response = wait_for_response(
+                    &mut reader,
+                    &mut child,
+                    &config,
+                    live_session.clone(),
+                    &cancellation,
+                    1000 + turn_index,
+                )
+                .await?;
+
+                let turn_id = start_response
+                    .get("result")
+                    .and_then(|value| value.get("turn"))
+                    .and_then(|value| value.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AppError::ResponseError(start_response.to_string()))?
+                    .to_string();
+
+                {
+                    let mut session = live_session.lock().await;
+                    session.turn_id = Some(turn_id.clone());
+                    session.session_id = Some(format!("{thread_id}-{turn_id}"));
+                    session.turn_count = turn_index;
+                }
+                let turn_deadline = Instant::now() + config.codex.turn_timeout;
+
+                let turn_finished = stream_turn(
+                    &mut reader,
+                    &mut writer,
+                    &mut child,
+                    turn_deadline,
+                    live_session.clone(),
+                    &cancellation,
+                )
+                .await?;
+                if !turn_finished {
+                    return Err(AppError::PortExit);
+                }
+
+                if turn_index >= config.agent.max_turns {
+                    break;
+                }
+
+                let refreshed = self
+                    .tracker
+                    .fetch_issue_states_by_ids(std::slice::from_ref(&issue.id))
+                    .await?;
+                let Some(current) = refreshed.into_iter().next() else {
+                    break;
+                };
+                let state = current.normalized_state();
+                if terminal_states.contains(&state) || !active_states.contains(&state) {
+                    break;
+                }
+
+                next_input = continuation_prompt.to_string();
             }
 
-            next_input = continuation_prompt.to_string();
+            Ok(())
         }
+        .await;
 
         shutdown_child(&mut child, &cancellation).await?;
-        Ok(())
+        attempt_result
     }
 }
 
@@ -221,6 +231,8 @@ fn spawn_codex(config: &ServiceConfig, workspace_path: &Path) -> AppResult<Child
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
 
     command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -282,7 +294,7 @@ async fn stream_turn<W>(
     reader: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     writer: &mut W,
     child: &mut Child,
-    config: &ServiceConfig,
+    turn_deadline: Instant,
     live_session: Arc<Mutex<LiveSession>>,
     cancellation: &CancellationToken,
 ) -> AppResult<bool>
@@ -290,12 +302,15 @@ where
     W: AsyncWriteExt + Unpin,
 {
     loop {
-        let next_line = timeout(
-            config.codex.turn_timeout,
-            next_protocol_line(reader, child, cancellation),
-        )
-        .await
-        .map_err(|_| AppError::TurnTimeout)??;
+        let remaining = turn_deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            return Err(AppError::TurnTimeout);
+        }
+        let next_line = timeout(remaining, next_protocol_line(reader, child, cancellation))
+            .await
+            .map_err(|_| AppError::TurnTimeout)??;
         let payload: Value = serde_json::from_str(&next_line)
             .map_err(|error| AppError::ResponseError(error.to_string()))?;
         process_async_message(&payload, live_session.clone()).await?;
@@ -447,12 +462,39 @@ async fn next_protocol_line(
 
 async fn shutdown_child(child: &mut Child, cancellation: &CancellationToken) -> AppResult<()> {
     if cancellation.is_cancelled() {
-        let _ = child.kill().await;
+        terminate_child(child, libc::SIGKILL).await?;
+        return Ok(());
     }
-    if child.try_wait()?.is_none() {
-        let _ = child.kill().await;
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+
+    terminate_child(child, libc::SIGTERM).await?;
+    if timeout(Duration::from_millis(250), child.wait())
+        .await
+        .is_err()
+    {
+        terminate_child(child, libc::SIGKILL).await?;
         let _ = child.wait().await;
     }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn terminate_child(child: &mut Child, signal: libc::c_int) -> AppResult<()> {
+    if let Some(pid) = child.id() {
+        // Put the shell into its own process group so shutdown can reach the spawned app-server too.
+        let _ = unsafe { libc::kill(-(pid as i32), signal) };
+    } else {
+        let _ = child.kill().await;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn terminate_child(child: &mut Child, _signal: i32) -> AppResult<()> {
+    let _ = child.kill().await;
     Ok(())
 }
 

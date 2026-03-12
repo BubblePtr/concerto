@@ -1,57 +1,25 @@
+mod common;
+
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
-use async_trait::async_trait;
 use axum::{Json, Router, extract::State, routing::post};
+use common::{SequencedTracker, sample_issue};
 use concerto::{
     agent::AgentRunner,
     config::{
         AgentConfig, CodexConfig, HooksConfig, PollingConfig, ServiceConfig, TrackerConfig,
         WorkspaceConfig,
     },
-    domain::Issue,
-    error::AppResult,
     tracker::{LinearTrackerClient, TrackerClient},
+    workflow::{load_workflow, render_prompt},
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex};
-
-struct SequencedTracker {
-    issue: Issue,
-    states: Vec<String>,
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl TrackerClient for SequencedTracker {
-    async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>> {
-        Ok(vec![self.issue.clone()])
-    }
-
-    async fn fetch_issues_by_states(&self, _state_names: &[String]) -> AppResult<Vec<Issue>> {
-        Ok(vec![self.issue.clone()])
-    }
-
-    async fn fetch_issue_states_by_ids(&self, _issue_ids: &[String]) -> AppResult<Vec<Issue>> {
-        let index = self.calls.fetch_add(1, Ordering::SeqCst);
-        let state = self.states.get(index).cloned().unwrap_or_else(|| {
-            self.states
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "Done".to_string())
-        });
-        let mut issue = self.issue.clone();
-        issue.state = state;
-        Ok(vec![issue])
-    }
-}
 
 #[tokio::test]
 async fn agent_runner_handles_approval_and_continuation() {
@@ -70,10 +38,12 @@ async fn agent_runner_handles_approval_and_continuation() {
         calls: AtomicUsize::new(0),
     });
 
-    let config = Arc::new(service_config(
+    let mut config = service_config(
         fake_codex_command(&script_path, &log_path, &pwd_path, "approval_then_complete"),
         temp.path(),
-    ));
+    );
+    config.agent.max_turns = 3;
+    let config = Arc::new(config);
     let runner = AgentRunner::new(tracker);
     let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
     let cancellation = tokio_util::sync::CancellationToken::new();
@@ -143,6 +113,52 @@ async fn agent_runner_fails_fast_on_user_input_request() {
     ));
 }
 
+#[tokio::test]
+async fn agent_runner_enforces_total_turn_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let exit_marker = temp.path().join("codex.exit");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let issue = sample_issue("Todo");
+    let tracker = Arc::new(SequencedTracker {
+        issue: issue.clone(),
+        states: vec!["Todo".to_string()],
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut config = service_config(
+        fake_codex_command_with_exit_marker(
+            &script_path,
+            &log_path,
+            &pwd_path,
+            "never_complete",
+            Some(&exit_marker),
+        ),
+        temp.path(),
+    );
+    config.codex.turn_timeout = Duration::from_millis(250);
+    let config = Arc::new(config);
+    let runner = AgentRunner::new(tracker);
+    let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
+    let cancellation = tokio_util::sync::CancellationToken::new();
+
+    let error = runner
+        .run_attempt(config, issue, None, &workspace, session, cancellation)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, concerto::error::AppError::TurnTimeout),
+        "unexpected error: {error:?}"
+    );
+    assert!(exit_marker.exists(), "timed out child was not shut down");
+}
+
 #[derive(Clone)]
 struct LinearState {
     requests: Arc<Mutex<Vec<Value>>>,
@@ -184,11 +200,85 @@ async fn linear_tracker_fetch_candidate_issues_paginates() {
     assert_eq!(requests[1]["variables"]["after"], json!("cursor-1"));
 }
 
+#[tokio::test]
+async fn linear_tracker_fetch_issue_states_by_ids_batches_large_requests() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string(), "In Progress".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let ids = (0..251)
+        .map(|index| format!("issue-{index}"))
+        .collect::<Vec<_>>();
+    let issues = client.fetch_issue_states_by_ids(&ids).await.unwrap();
+
+    assert_eq!(issues.len(), 251);
+    assert_eq!(issues[0].id, "issue-0");
+    assert_eq!(issues[250].id, "issue-250");
+
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["variables"]["ids"].as_array().unwrap().len(),
+        250
+    );
+    assert_eq!(requests[1]["variables"]["ids"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn workflow_example_loads_and_renders() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("WORKFLOW.example.md");
+    let workflow = load_workflow(&path).unwrap();
+    let config = concerto::config::ServiceConfig::from_workflow(path, workflow.clone()).unwrap();
+    let rendered = render_prompt(&config.prompt_template, &sample_issue("Todo"), Some(2)).unwrap();
+
+    assert_eq!(config.tracker.kind, "linear");
+    assert!(rendered.contains("ABC-1"));
+    assert!(rendered.contains("第 2 次"));
+}
+
 async fn linear_handler(
     State(state): State<LinearState>,
     Json(payload): Json<Value>,
 ) -> Json<Value> {
     state.requests.lock().await.push(payload.clone());
+    if let Some(ids) = payload
+        .get("variables")
+        .and_then(|value| value.get("ids"))
+        .and_then(Value::as_array)
+    {
+        let nodes = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|id| linear_issue(id, id, "Todo"))
+            .collect::<Vec<_>>();
+        return Json(json!({
+            "data": {
+                "issues": {
+                    "nodes": nodes,
+                }
+            }
+        }));
+    }
+
     let after = payload
         .get("variables")
         .and_then(|value| value.get("after"))
@@ -235,23 +325,6 @@ fn linear_issue(id: &str, identifier: &str, state: &str) -> Value {
     })
 }
 
-fn sample_issue(state: &str) -> Issue {
-    Issue {
-        id: "issue-1".to_string(),
-        identifier: "ABC-1".to_string(),
-        title: "Test issue".to_string(),
-        description: Some("body".to_string()),
-        priority: Some(1),
-        state: state.to_string(),
-        branch_name: None,
-        url: None,
-        labels: Vec::new(),
-        blocked_by: Vec::new(),
-        created_at: None,
-        updated_at: None,
-    }
-}
-
 fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
     ServiceConfig {
         workflow_path: PathBuf::from("WORKFLOW.md"),
@@ -296,11 +369,25 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
 }
 
 fn fake_codex_command(script_path: &Path, log_path: &Path, pwd_path: &Path, mode: &str) -> String {
+    fake_codex_command_with_exit_marker(script_path, log_path, pwd_path, mode, None)
+}
+
+fn fake_codex_command_with_exit_marker(
+    script_path: &Path,
+    log_path: &Path,
+    pwd_path: &Path,
+    mode: &str,
+    exit_marker: Option<&Path>,
+) -> String {
+    let exit_marker = exit_marker
+        .map(shell_escape_path)
+        .unwrap_or_else(|| "''".to_string());
     format!(
-        "FAKE_CODEX_LOG={} FAKE_CODEX_PWD={} FAKE_CODEX_MODE={} {}",
+        "FAKE_CODEX_LOG={} FAKE_CODEX_PWD={} FAKE_CODEX_MODE={} FAKE_CODEX_EXIT_MARKER={} {}",
         shell_escape_path(log_path),
         shell_escape_path(pwd_path),
         shell_escape_value(mode),
+        exit_marker,
         shell_escape_path(script_path),
     )
 }
@@ -317,12 +404,15 @@ fn write_fake_codex_script(dir: &Path) -> std::io::Result<PathBuf> {
     let script_path = dir.join("fake_codex.sh");
     let script = r#"#!/bin/sh
 set -eu
-turn_count=0
-: "${FAKE_CODEX_LOG:?}"
-: "${FAKE_CODEX_PWD:?}"
-: "${FAKE_CODEX_MODE:?}"
-pwd > "$FAKE_CODEX_PWD"
-while IFS= read -r line; do
+	turn_count=0
+	: "${FAKE_CODEX_LOG:?}"
+	: "${FAKE_CODEX_PWD:?}"
+	: "${FAKE_CODEX_MODE:?}"
+	if [ -n "${FAKE_CODEX_EXIT_MARKER:-}" ]; then
+	  trap 'printf exited > "$FAKE_CODEX_EXIT_MARKER"' EXIT
+	fi
+	pwd > "$FAKE_CODEX_PWD"
+	while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_CODEX_LOG"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -348,6 +438,12 @@ while IFS= read -r line; do
           ;;
         input_required)
           printf '{"method":"item/tool/requestUserInput","params":{}}\n'
+          ;;
+        never_complete)
+          while :; do
+            printf '{"method":"notification","params":{"message":"still working"}}\n'
+            sleep 1
+          done
           ;;
       esac
       ;;

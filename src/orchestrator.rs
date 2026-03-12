@@ -33,6 +33,12 @@ enum OrchestratorEvent {
     RefreshRequested,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservationDecision {
+    Reserved,
+    Rejected,
+}
+
 #[derive(Debug)]
 pub enum WorkerOutcome {
     Completed,
@@ -310,7 +316,7 @@ impl Orchestrator {
         sort_issues_for_dispatch(&mut issues);
 
         for issue in issues {
-            if !self.can_dispatch(&issue, None).await {
+            if self.try_reserve_issue(&issue, None).await != ReservationDecision::Reserved {
                 continue;
             }
             if let Err(error) = self.dispatch_issue(issue, None).await {
@@ -342,7 +348,9 @@ impl Orchestrator {
             return;
         };
 
-        if self.can_dispatch(&issue, Some(retry.attempt)).await {
+        if self.try_reserve_issue(&issue, Some(retry.attempt)).await
+            == ReservationDecision::Reserved
+        {
             if let Err(error) = self.dispatch_issue(issue, Some(retry.attempt)).await {
                 error!(error = %error, "retry_dispatch outcome=failed");
             }
@@ -361,8 +369,17 @@ impl Orchestrator {
         let config = self.inner.config.lock().await.clone();
         let workspace_manager = self.inner.workspace_manager.lock().await.clone();
         let tracker = self.inner.tracker.lock().await.clone();
-        let workspace = workspace_manager.prepare(&issue).await?;
-        workspace_manager.before_run(&workspace).await?;
+        let workspace = match workspace_manager.prepare(&issue).await {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.release_claim(&issue.id).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = workspace_manager.before_run(&workspace).await {
+            self.release_claim(&issue.id).await;
+            return Err(error);
+        }
         let runner = AgentRunner::new(tracker);
         let live_session = Arc::new(Mutex::new(LiveSession::default()));
         let cancellation = CancellationToken::new();
@@ -419,7 +436,6 @@ impl Orchestrator {
         });
 
         let mut state = self.inner.state.lock().await;
-        state.claimed.insert(issue.id.clone());
         state.retry_attempts.remove(&issue.id);
         state.running.insert(
             issue.id.clone(),
@@ -531,6 +547,17 @@ impl Orchestrator {
 
         for issue_id in running_ids {
             let Some(issue) = by_id.get(&issue_id).cloned() else {
+                let issue = {
+                    let state = self.inner.state.lock().await;
+                    state
+                        .running
+                        .get(&issue_id)
+                        .map(|entry| entry.issue.clone())
+                };
+                if let Some(issue) = issue {
+                    self.stop_issue(&issue_id, issue, false, StopReason::Inactive)
+                        .await;
+                }
                 continue;
             };
             let state_name = issue.normalized_state();
@@ -617,14 +644,14 @@ impl Orchestrator {
         }
     }
 
-    async fn can_dispatch(&self, issue: &Issue, attempt: Option<u32>) -> bool {
+    async fn try_reserve_issue(&self, issue: &Issue, attempt: Option<u32>) -> ReservationDecision {
         let config = self.inner.config.lock().await.clone();
         let active = config.active_states_normalized();
         let terminal = config.terminal_states_normalized();
         let normalized_state = issue.normalized_state();
 
         if terminal.contains(&normalized_state) || !active.contains(&normalized_state) {
-            return false;
+            return ReservationDecision::Rejected;
         }
 
         if normalized_state == "todo"
@@ -636,20 +663,20 @@ impl Orchestrator {
                     .unwrap_or(false)
             })
         {
-            return false;
+            return ReservationDecision::Rejected;
         }
 
-        let state = self.inner.state.lock().await;
+        let mut state = self.inner.state.lock().await;
         if state.running.contains_key(&issue.id) {
-            return false;
+            return ReservationDecision::Rejected;
         }
 
         if attempt.is_none() && state.claimed.contains(&issue.id) {
-            return false;
+            return ReservationDecision::Rejected;
         }
 
         if state.running.len() >= config.agent.max_concurrent_agents {
-            return false;
+            return ReservationDecision::Rejected;
         }
 
         let per_state_limit = config
@@ -664,7 +691,17 @@ impl Orchestrator {
             .values()
             .filter(|entry| entry.issue.normalized_state() == normalized_state)
             .count();
-        state_running < per_state_limit
+        if state_running >= per_state_limit {
+            return ReservationDecision::Rejected;
+        }
+
+        state.claimed.insert(issue.id.clone());
+        ReservationDecision::Reserved
+    }
+
+    async fn release_claim(&self, issue_id: &str) {
+        let mut state = self.inner.state.lock().await;
+        state.claimed.remove(issue_id);
     }
 
     async fn schedule_retry(
@@ -699,13 +736,32 @@ impl Orchestrator {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, path::PathBuf};
+    use std::{collections::HashMap, path::PathBuf, sync::Arc};
+
+    use async_trait::async_trait;
 
     use super::*;
+    use crate::tracker::TrackerClient;
 
-    #[tokio::test]
-    async fn continuation_retry_uses_short_delay() {
-        let config = ServiceConfig {
+    struct MissingIssueTracker;
+
+    #[async_trait]
+    impl TrackerClient for MissingIssueTracker {
+        async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_issues_by_states(&self, _state_names: &[String]) -> AppResult<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_issue_states_by_ids(&self, _issue_ids: &[String]) -> AppResult<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn test_config() -> ServiceConfig {
+        ServiceConfig {
             workflow_path: PathBuf::from("WORKFLOW.md"),
             tracker: crate::config::TrackerConfig {
                 kind: "linear".to_string(),
@@ -744,13 +800,112 @@ mod tests {
                 stall_timeout: 1000,
             },
             prompt_template: "Hi".to_string(),
-        };
-        let orchestrator = Orchestrator::new(config).await.unwrap();
+        }
+    }
+
+    fn sample_issue() -> Issue {
+        Issue {
+            id: "issue-1".to_string(),
+            identifier: "ABC-1".to_string(),
+            title: "Test".to_string(),
+            description: None,
+            priority: Some(1),
+            state: "Todo".to_string(),
+            branch_name: None,
+            url: None,
+            labels: Vec::new(),
+            blocked_by: Vec::new(),
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn continuation_retry_uses_short_delay() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
         orchestrator
             .schedule_retry("1".to_string(), "ABC-1".to_string(), 1, None)
             .await;
         let state = orchestrator.inner.state.lock().await;
         let retry = state.retry_attempts.get("1").unwrap();
         assert!(retry.due_at <= Instant::now() + Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn reservation_rolls_back_when_prepare_fails() {
+        let mut config = test_config();
+        config.workspace.root = PathBuf::from("/dev/null/concerto-invalid");
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+        let issue = sample_issue();
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&issue, None).await,
+            ReservationDecision::Reserved
+        );
+        assert!(
+            orchestrator
+                .dispatch_issue(issue.clone(), None)
+                .await
+                .is_err()
+        );
+
+        {
+            let state = orchestrator.inner.state.lock().await;
+            assert!(!state.claimed.contains(&issue.id));
+        }
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&issue, None).await,
+            ReservationDecision::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_missing_issue_releases_claim() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        *orchestrator.inner.tracker.lock().await = Arc::new(MissingIssueTracker);
+
+        let issue = sample_issue();
+        let cancellation = CancellationToken::new();
+        let child_cancellation = cancellation.clone();
+        let worker_handle = tokio::spawn(async move {
+            child_cancellation.cancelled().await;
+        });
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state.running.insert(
+                issue.id.clone(),
+                RunningEntry {
+                    issue: issue.clone(),
+                    retry_attempt: None,
+                    started_at: time::OffsetDateTime::now_utc(),
+                    started_monotonic: Instant::now(),
+                    live_session: Arc::new(tokio::sync::Mutex::new(LiveSession::default())),
+                    cancellation: cancellation.clone(),
+                    stop_directive: Arc::new(tokio::sync::Mutex::new(None)),
+                    worker_handle,
+                },
+            );
+        }
+
+        orchestrator.reconcile_running().await;
+        assert!(cancellation.is_cancelled());
+
+        orchestrator
+            .finish_worker(
+                issue.id.clone(),
+                issue.identifier.clone(),
+                Ok(WorkerOutcome::Cancelled {
+                    cleanup_workspace: false,
+                    reason: "Inactive:cancelled_by_reconciliation".to_string(),
+                }),
+            )
+            .await;
+
+        let state = orchestrator.inner.state.lock().await;
+        assert!(!state.claimed.contains(&issue.id));
+        assert!(!state.running.contains_key(&issue.id));
     }
 }
