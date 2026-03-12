@@ -736,7 +736,11 @@ impl Orchestrator {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, path::PathBuf, sync::Arc};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        path::PathBuf,
+        sync::Arc,
+    };
 
     use async_trait::async_trait;
 
@@ -744,6 +748,12 @@ mod tests {
     use crate::tracker::TrackerClient;
 
     struct MissingIssueTracker;
+
+    struct StateTracker {
+        issue: Issue,
+    }
+
+    struct ErrorTracker;
 
     #[async_trait]
     impl TrackerClient for MissingIssueTracker {
@@ -760,6 +770,36 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl TrackerClient for StateTracker {
+        async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>> {
+            Ok(vec![self.issue.clone()])
+        }
+
+        async fn fetch_issues_by_states(&self, _state_names: &[String]) -> AppResult<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_issue_states_by_ids(&self, _issue_ids: &[String]) -> AppResult<Vec<Issue>> {
+            Ok(vec![self.issue.clone()])
+        }
+    }
+
+    #[async_trait]
+    impl TrackerClient for ErrorTracker {
+        async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_issues_by_states(&self, _state_names: &[String]) -> AppResult<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_issue_states_by_ids(&self, _issue_ids: &[String]) -> AppResult<Vec<Issue>> {
+            Err(AppError::Config("tracker refresh failed".to_string()))
+        }
+    }
+
     fn test_config() -> ServiceConfig {
         ServiceConfig {
             workflow_path: PathBuf::from("WORKFLOW.md"),
@@ -768,7 +808,7 @@ mod tests {
                 endpoint: "http://localhost".to_string(),
                 api_key: Some("token".to_string()),
                 project_slug: Some("demo".to_string()),
-                active_states: vec!["Todo".to_string()],
+                active_states: vec!["Todo".to_string(), "In Progress".to_string()],
                 terminal_states: vec!["Done".to_string()],
             },
             polling: crate::config::PollingConfig {
@@ -804,19 +844,36 @@ mod tests {
     }
 
     fn sample_issue() -> Issue {
+        sample_issue_with_state("Todo")
+    }
+
+    fn sample_issue_with_state(state: &str) -> Issue {
         Issue {
             id: "issue-1".to_string(),
             identifier: "ABC-1".to_string(),
             title: "Test".to_string(),
             description: None,
             priority: Some(1),
-            state: "Todo".to_string(),
+            state: state.to_string(),
             branch_name: None,
             url: None,
             labels: Vec::new(),
             blocked_by: Vec::new(),
             created_at: None,
             updated_at: None,
+        }
+    }
+
+    fn running_entry(issue: Issue, retry_attempt: Option<u32>) -> RunningEntry {
+        RunningEntry {
+            issue,
+            retry_attempt,
+            started_at: time::OffsetDateTime::now_utc(),
+            started_monotonic: Instant::now() - Duration::from_secs(1),
+            live_session: Arc::new(tokio::sync::Mutex::new(LiveSession::default())),
+            cancellation: CancellationToken::new(),
+            stop_directive: Arc::new(tokio::sync::Mutex::new(None)),
+            worker_handle: tokio::spawn(async {}),
         }
     }
 
@@ -829,6 +886,58 @@ mod tests {
         let state = orchestrator.inner.state.lock().await;
         let retry = state.retry_attempts.get("1").unwrap();
         assert!(retry.due_at <= Instant::now() + Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn failed_retry_backoff_grows_and_is_capped() {
+        let mut config = test_config();
+        config.agent.max_retry_backoff = Duration::from_secs(15);
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+
+        orchestrator
+            .schedule_retry(
+                "issue-1".to_string(),
+                "ABC-1".to_string(),
+                1,
+                Some("boom".to_string()),
+            )
+            .await;
+        let due_first = {
+            let state = orchestrator.inner.state.lock().await;
+            state.retry_attempts.get("issue-1").unwrap().due_at
+        };
+
+        orchestrator
+            .schedule_retry(
+                "issue-2".to_string(),
+                "ABC-2".to_string(),
+                2,
+                Some("boom".to_string()),
+            )
+            .await;
+        let due_second = {
+            let state = orchestrator.inner.state.lock().await;
+            state.retry_attempts.get("issue-2").unwrap().due_at
+        };
+
+        orchestrator
+            .schedule_retry(
+                "issue-3".to_string(),
+                "ABC-3".to_string(),
+                3,
+                Some("boom".to_string()),
+            )
+            .await;
+        let now = Instant::now();
+        let state = orchestrator.inner.state.lock().await;
+        let retry_third = state.retry_attempts.get("issue-3").unwrap();
+
+        assert!(state.claimed.contains("issue-3"));
+        assert_eq!(retry_third.attempt, 3);
+        assert_eq!(retry_third.error.as_deref(), Some("boom"));
+        assert!(due_second > due_first);
+        assert!(retry_third.due_at.saturating_duration_since(now) <= Duration::from_secs(16));
+        assert!(retry_third.due_at.saturating_duration_since(now) >= Duration::from_secs(14));
     }
 
     #[tokio::test]
@@ -858,6 +967,235 @@ mod tests {
             orchestrator.try_reserve_issue(&issue, None).await,
             ReservationDecision::Reserved
         );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_rejects_non_active_and_terminal_states() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+
+        assert_eq!(
+            orchestrator
+                .try_reserve_issue(&sample_issue_with_state("Blocked"), None)
+                .await,
+            ReservationDecision::Rejected
+        );
+        assert_eq!(
+            orchestrator
+                .try_reserve_issue(&sample_issue_with_state("Done"), None)
+                .await,
+            ReservationDecision::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_rejects_todo_issue_with_non_terminal_blocker() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let mut issue = sample_issue();
+        issue.blocked_by.push(crate::domain::BlockerRef {
+            id: Some("blocker-1".to_string()),
+            identifier: Some("ABC-9".to_string()),
+            state: Some("In Progress".to_string()),
+        });
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&issue, None).await,
+            ReservationDecision::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_rejects_running_and_claimed_issue_but_allows_retry_attempt() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state
+                .running
+                .insert(issue.id.clone(), running_entry(issue.clone(), None));
+        }
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&issue, None).await,
+            ReservationDecision::Rejected
+        );
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.running.remove(&issue.id);
+        }
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&issue, None).await,
+            ReservationDecision::Rejected
+        );
+        assert_eq!(
+            orchestrator.try_reserve_issue(&issue, Some(2)).await,
+            ReservationDecision::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_honors_global_limit() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let todo_issue = sample_issue_with_state("Todo");
+        let in_progress_issue = Issue {
+            id: "issue-3".to_string(),
+            identifier: "ABC-3".to_string(),
+            state: "In Progress".to_string(),
+            ..sample_issue()
+        };
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state
+                .running
+                .insert(todo_issue.id.clone(), running_entry(todo_issue.clone(), None));
+        }
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&in_progress_issue, None).await,
+            ReservationDecision::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_honors_per_state_limits_without_blocking_other_states() {
+        let mut config = test_config();
+        config.agent.max_concurrent_agents = 2;
+        config.agent.max_concurrent_agents_by_state =
+            BTreeMap::from([(String::from("todo"), 1usize)]);
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+        let todo_issue = sample_issue_with_state("Todo");
+        let other_todo = Issue {
+            id: "issue-2".to_string(),
+            identifier: "ABC-2".to_string(),
+            state: "Todo".to_string(),
+            ..sample_issue()
+        };
+        let in_progress_issue = Issue {
+            id: "issue-3".to_string(),
+            identifier: "ABC-3".to_string(),
+            state: "In Progress".to_string(),
+            ..sample_issue()
+        };
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state
+                .running
+                .insert(todo_issue.id.clone(), running_entry(todo_issue.clone(), None));
+        }
+
+        assert_eq!(
+            orchestrator.try_reserve_issue(&other_todo, None).await,
+            ReservationDecision::Rejected
+        );
+        assert_eq!(
+            orchestrator.try_reserve_issue(&in_progress_issue, None).await,
+            ReservationDecision::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_worker_completed_schedules_continuation_retry_and_tracks_usage() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+        let entry = running_entry(issue.clone(), None);
+        {
+            let mut session = entry.live_session.lock().await;
+            session.codex_input_tokens = 12;
+            session.codex_output_tokens = 8;
+            session.codex_total_tokens = 20;
+        }
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state.running.insert(issue.id.clone(), entry);
+        }
+
+        orchestrator
+            .finish_worker(
+                issue.id.clone(),
+                issue.identifier.clone(),
+                Ok(WorkerOutcome::Completed),
+            )
+            .await;
+
+        let state = orchestrator.inner.state.lock().await;
+        let retry = state.retry_attempts.get(&issue.id).unwrap();
+        assert!(state.claimed.contains(&issue.id));
+        assert_eq!(retry.attempt, 1);
+        assert!(retry.error.is_none());
+        assert_eq!(state.codex_totals.input_tokens, 12);
+        assert_eq!(state.codex_totals.output_tokens, 8);
+        assert_eq!(state.codex_totals.total_tokens, 20);
+        assert!(state.codex_totals.seconds_running > 0.0);
+    }
+
+    #[tokio::test]
+    async fn finish_worker_retryable_failure_increments_attempt() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state
+                .running
+                .insert(issue.id.clone(), running_entry(issue.clone(), Some(2)));
+        }
+
+        orchestrator
+            .finish_worker(
+                issue.id.clone(),
+                issue.identifier.clone(),
+                Ok(WorkerOutcome::RetryableFailure("boom".to_string())),
+            )
+            .await;
+
+        let state = orchestrator.inner.state.lock().await;
+        let retry = state.retry_attempts.get(&issue.id).unwrap();
+        assert!(state.claimed.contains(&issue.id));
+        assert_eq!(retry.attempt, 3);
+        assert_eq!(retry.error.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn finish_worker_cancelled_cleanup_true_removes_workspace_and_releases_claim() {
+        let mut config = test_config();
+        let temp = tempfile::tempdir().unwrap();
+        config.workspace.root = temp.path().join("workspaces");
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+        let issue = sample_issue_with_state("Done");
+        let workspace_path = temp.path().join("workspaces").join("ABC-1");
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state
+                .running
+                .insert(issue.id.clone(), running_entry(issue.clone(), None));
+        }
+
+        orchestrator
+            .finish_worker(
+                issue.id.clone(),
+                issue.identifier.clone(),
+                Ok(WorkerOutcome::Cancelled {
+                    cleanup_workspace: true,
+                    reason: "Terminal:cancelled_by_reconciliation".to_string(),
+                }),
+            )
+            .await;
+
+        let state = orchestrator.inner.state.lock().await;
+        assert!(!state.claimed.contains(&issue.id));
+        assert!(!state.running.contains_key(&issue.id));
+        assert!(!workspace_path.exists());
     }
 
     #[tokio::test]
@@ -907,5 +1245,102 @@ mod tests {
         let state = orchestrator.inner.state.lock().await;
         assert!(!state.claimed.contains(&issue.id));
         assert!(!state.running.contains_key(&issue.id));
+    }
+
+    #[tokio::test]
+    async fn reconcile_terminal_issue_cancels_with_cleanup() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+        let entry = running_entry(issue.clone(), None);
+        let cancellation = entry.cancellation.clone();
+        let stop_directive = entry.stop_directive.clone();
+        *orchestrator.inner.tracker.lock().await = Arc::new(StateTracker {
+            issue: sample_issue_with_state("Done"),
+        });
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state.running.insert(issue.id.clone(), entry);
+        }
+
+        orchestrator.reconcile_running().await;
+
+        let directive = stop_directive.lock().await.clone().unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(directive.cleanup_workspace);
+        assert!(matches!(directive.reason, StopReason::Terminal));
+    }
+
+    #[tokio::test]
+    async fn reconcile_inactive_issue_cancels_without_cleanup() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+        let entry = running_entry(issue.clone(), None);
+        let cancellation = entry.cancellation.clone();
+        let stop_directive = entry.stop_directive.clone();
+        *orchestrator.inner.tracker.lock().await = Arc::new(StateTracker {
+            issue: sample_issue_with_state("Blocked"),
+        });
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state.running.insert(issue.id.clone(), entry);
+        }
+
+        orchestrator.reconcile_running().await;
+
+        let directive = stop_directive.lock().await.clone().unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(!directive.cleanup_workspace);
+        assert!(matches!(directive.reason, StopReason::Inactive));
+    }
+
+    #[tokio::test]
+    async fn reconcile_refresh_failure_keeps_running_worker_alive() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+        let entry = running_entry(issue.clone(), None);
+        let cancellation = entry.cancellation.clone();
+        let stop_directive = entry.stop_directive.clone();
+        *orchestrator.inner.tracker.lock().await = Arc::new(ErrorTracker);
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state.running.insert(issue.id.clone(), entry);
+        }
+
+        orchestrator.reconcile_running().await;
+
+        assert!(!cancellation.is_cancelled());
+        assert!(stop_directive.lock().await.is_none());
+        let state = orchestrator.inner.state.lock().await;
+        assert!(state.running.contains_key(&issue.id));
+    }
+
+    #[tokio::test]
+    async fn reconcile_active_issue_updates_running_state() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+        *orchestrator.inner.tracker.lock().await = Arc::new(StateTracker {
+            issue: sample_issue_with_state("In Progress"),
+        });
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state
+                .running
+                .insert(issue.id.clone(), running_entry(issue.clone(), None));
+        }
+
+        orchestrator.reconcile_running().await;
+
+        let state = orchestrator.inner.state.lock().await;
+        assert_eq!(
+            state.running.get(&issue.id).unwrap().issue.state,
+            "In Progress"
+        );
     }
 }

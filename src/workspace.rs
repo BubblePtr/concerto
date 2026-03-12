@@ -182,6 +182,8 @@ fn absolutize(path: &Path) -> AppResult<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -196,5 +198,169 @@ mod tests {
         let path = temp.path().join("outside");
         let err = ensure_path_within_root(&root, &path).unwrap_err();
         assert!(matches!(err, AppError::Workspace(_)));
+    }
+
+    fn sample_issue() -> Issue {
+        Issue {
+            id: "issue-1".to_string(),
+            identifier: "ABC-1".to_string(),
+            title: "Test".to_string(),
+            description: None,
+            priority: Some(1),
+            state: "Todo".to_string(),
+            branch_name: None,
+            url: None,
+            labels: Vec::new(),
+            blocked_by: Vec::new(),
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_marks_first_create_and_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(
+            temp.path().join("workspaces"),
+            HooksConfig {
+                after_create: None,
+                before_run: None,
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+        );
+
+        let first = manager.prepare(&sample_issue()).await.unwrap();
+        let second = manager.prepare(&sample_issue()).await.unwrap();
+
+        assert!(first.created_now);
+        assert!(!second.created_now);
+        assert_eq!(first.workspace_key, "ABC-1");
+        assert_eq!(first.path, second.path);
+    }
+
+    #[tokio::test]
+    async fn before_run_ignores_missing_and_blank_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            path: temp.path().join("workspace"),
+            workspace_key: "ABC-1".to_string(),
+            created_now: true,
+        };
+        fs::create_dir_all(&workspace.path).unwrap();
+
+        let manager_none = WorkspaceManager::new(
+            temp.path().join("workspaces-none"),
+            HooksConfig {
+                after_create: None,
+                before_run: None,
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+        );
+        manager_none.before_run(&workspace).await.unwrap();
+
+        let manager_blank = WorkspaceManager::new(
+            temp.path().join("workspaces-blank"),
+            HooksConfig {
+                after_create: None,
+                before_run: Some("   ".to_string()),
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+        );
+        manager_blank.before_run(&workspace).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_terminal_missing_directory_is_noop() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(
+            temp.path().join("workspaces"),
+            HooksConfig {
+                after_create: None,
+                before_run: None,
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+        );
+
+        manager.cleanup_terminal("ABC-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hook_timeout_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(
+            temp.path().join("workspaces"),
+            HooksConfig {
+                after_create: None,
+                before_run: Some("sleep 1".to_string()),
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_millis(50),
+            },
+        );
+        let workspace = Workspace {
+            path: temp.path().join("workspace"),
+            workspace_key: "ABC-1".to_string(),
+            created_now: true,
+        };
+        fs::create_dir_all(&workspace.path).unwrap();
+
+        let err = manager.before_run(&workspace).await.unwrap_err();
+        assert!(matches!(err, AppError::HookTimeout(name) if name == "before_run"));
+    }
+
+    #[tokio::test]
+    async fn hook_failure_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(
+            temp.path().join("workspaces"),
+            HooksConfig {
+                after_create: None,
+                before_run: Some("echo fail >&2; exit 7".to_string()),
+                after_run: None,
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+        );
+        let workspace = Workspace {
+            path: temp.path().join("workspace"),
+            workspace_key: "ABC-1".to_string(),
+            created_now: true,
+        };
+        fs::create_dir_all(&workspace.path).unwrap();
+
+        let err = manager.before_run(&workspace).await.unwrap_err();
+        assert!(matches!(err, AppError::HookFailed(message) if message.contains("before_run: fail")));
+    }
+
+    #[tokio::test]
+    async fn after_run_failure_is_swallowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(
+            temp.path().join("workspaces"),
+            HooksConfig {
+                after_create: None,
+                before_run: None,
+                after_run: Some("echo fail >&2; exit 9".to_string()),
+                before_remove: None,
+                timeout: Duration::from_secs(1),
+            },
+        );
+        let workspace = Workspace {
+            path: temp.path().join("workspace"),
+            workspace_key: "ABC-1".to_string(),
+            created_now: true,
+        };
+        fs::create_dir_all(&workspace.path).unwrap();
+
+        manager.after_run(&workspace).await;
+        assert!(workspace.path.exists());
     }
 }

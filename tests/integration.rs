@@ -159,6 +159,166 @@ async fn agent_runner_enforces_total_turn_timeout() {
     assert!(exit_marker.exists(), "timed out child was not shut down");
 }
 
+#[tokio::test]
+async fn agent_runner_returns_port_exit_when_codex_exits_early() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let config = Arc::new(service_config(
+        fake_codex_command(&script_path, &log_path, &pwd_path, "exit_on_initialize"),
+        temp.path(),
+    ));
+    let runner = AgentRunner::new(Arc::new(SequencedTracker {
+        issue: sample_issue("Todo"),
+        states: vec!["Todo".to_string()],
+        calls: AtomicUsize::new(0),
+    }));
+    let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
+
+    let error = runner
+        .run_attempt(
+            config,
+            sample_issue("Todo"),
+            None,
+            &workspace,
+            session,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, concerto::error::AppError::PortExit));
+}
+
+#[tokio::test]
+async fn agent_runner_returns_response_error_for_missing_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let config = Arc::new(service_config(
+        fake_codex_command(&script_path, &log_path, &pwd_path, "missing_thread_id"),
+        temp.path(),
+    ));
+    let runner = AgentRunner::new(Arc::new(SequencedTracker {
+        issue: sample_issue("Todo"),
+        states: vec!["Todo".to_string()],
+        calls: AtomicUsize::new(0),
+    }));
+    let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
+
+    let error = runner
+        .run_attempt(
+            config,
+            sample_issue("Todo"),
+            None,
+            &workspace,
+            session,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        concerto::error::AppError::ResponseError(_)
+    ));
+}
+
+#[tokio::test]
+async fn agent_runner_returns_turn_cancelled_when_cancellation_is_triggered() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let config = Arc::new(service_config(
+        fake_codex_command_with_exit_marker(&script_path, &log_path, &pwd_path, "never_complete", None),
+        temp.path(),
+    ));
+    let runner = AgentRunner::new(Arc::new(SequencedTracker {
+        issue: sample_issue("Todo"),
+        states: vec!["Todo".to_string()],
+        calls: AtomicUsize::new(0),
+    }));
+    let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let child_cancellation = cancellation.clone();
+
+    let handle = tokio::spawn(async move {
+        runner
+            .run_attempt(
+                config,
+                sample_issue("Todo"),
+                None,
+                &workspace,
+                session,
+                child_cancellation,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancellation.cancel();
+
+    let error = handle.await.unwrap().unwrap_err();
+    assert!(matches!(
+        error,
+        concerto::error::AppError::TurnCancelled(message) if message == "cancelled_by_reconciliation"
+    ));
+}
+
+#[tokio::test]
+async fn agent_runner_with_max_turns_one_skips_continuation_state_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let tracker = Arc::new(SequencedTracker {
+        issue: sample_issue("Todo"),
+        states: vec!["Todo".to_string(), "Done".to_string()],
+        calls: AtomicUsize::new(0),
+    });
+    let mut config = service_config(
+        fake_codex_command(&script_path, &log_path, &pwd_path, "approval_then_complete"),
+        temp.path(),
+    );
+    config.agent.max_turns = 1;
+
+    let runner = AgentRunner::new(tracker.clone());
+    let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
+
+    runner
+        .run_attempt(
+            Arc::new(config),
+            sample_issue("Todo"),
+            None,
+            &workspace,
+            session,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(tracker.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[derive(Clone)]
 struct LinearState {
     requests: Arc<Mutex<Vec<Value>>>,
@@ -243,6 +403,135 @@ async fn linear_tracker_fetch_issue_states_by_ids_batches_large_requests() {
     assert_eq!(requests[1]["variables"]["ids"].as_array().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn linear_tracker_returns_graphql_errors() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_errors_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let error = client.fetch_candidate_issues().await.unwrap_err();
+    assert!(matches!(
+        error,
+        concerto::error::AppError::LinearGraphqlErrors(message) if message.contains("boom")
+    ));
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn linear_tracker_returns_http_status_errors() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_status_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let error = client.fetch_candidate_issues().await.unwrap_err();
+    assert!(matches!(
+        error,
+        concerto::error::AppError::LinearApiStatus(message) if message.contains("500")
+    ));
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn linear_tracker_empty_issue_state_lookup_short_circuits_without_requests() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let issues = client.fetch_issue_states_by_ids(&[]).await.unwrap();
+    assert!(issues.is_empty());
+    assert!(requests.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn linear_tracker_requires_end_cursor_for_pagination() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_missing_cursor_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let error = client.fetch_candidate_issues().await.unwrap_err();
+    assert!(matches!(
+        error,
+        concerto::error::AppError::LinearMissingEndCursor
+    ));
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
 #[test]
 fn workflow_example_loads_and_renders() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("WORKFLOW.example.md");
@@ -308,6 +597,42 @@ async fn linear_handler(
     Json(body)
 }
 
+async fn linear_errors_handler(
+    State(state): State<LinearState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    state.requests.lock().await.push(payload);
+    Json(json!({
+        "errors": [{ "message": "boom" }]
+    }))
+}
+
+async fn linear_missing_cursor_handler(
+    State(state): State<LinearState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    state.requests.lock().await.push(payload);
+    Json(json!({
+        "data": {
+            "issues": {
+                "nodes": [linear_issue("1", "ABC-1", "Todo")],
+                "pageInfo": { "hasNextPage": true, "endCursor": null }
+            }
+        }
+    }))
+}
+
+async fn linear_status_handler(
+    State(state): State<LinearState>,
+    Json(payload): Json<Value>,
+) -> impl axum::response::IntoResponse {
+    state.requests.lock().await.push(payload);
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "bad gateway" })),
+    )
+}
+
 fn linear_issue(id: &str, identifier: &str, state: &str) -> Value {
     json!({
         "id": id,
@@ -361,7 +686,7 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
             thread_sandbox: Some("danger-full-access".to_string()),
             turn_sandbox_policy: Some("danger-full-access".to_string()),
             turn_timeout: Duration::from_secs(2),
-            read_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_secs(5),
             stall_timeout: 1_000,
         },
         prompt_template: "Work on {{ issue.identifier }}".to_string(),
@@ -415,12 +740,29 @@ set -eu
 	while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_CODEX_LOG"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
+    case "$line" in
     *'"method":"initialize"'*)
-      printf '{"id":%s,"result":{"serverInfo":{"name":"fake"}}}\n' "$id"
+      case "$FAKE_CODEX_MODE" in
+        exit_on_initialize)
+          exit 0
+          ;;
+        malformed_initialize)
+          printf 'not-json\n'
+          ;;
+        *)
+          printf '{"id":%s,"result":{"serverInfo":{"name":"fake"}}}\n' "$id"
+          ;;
+      esac
       ;;
     *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$id"
+      case "$FAKE_CODEX_MODE" in
+        missing_thread_id)
+          printf '{"id":%s,"result":{"thread":{}}}\n' "$id"
+          ;;
+        *)
+          printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$id"
+          ;;
+      esac
       ;;
     *'"method":"turn/start"'*)
       turn_count=$((turn_count + 1))
