@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod config;
+pub mod dynamic_tool;
 pub mod domain;
 pub mod error;
 pub mod logging;

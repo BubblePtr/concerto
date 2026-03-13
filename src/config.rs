@@ -64,7 +64,14 @@ impl ServiceConfig {
                 .tracker
                 .as_ref()
                 .and_then(|tracker| tracker.active_states.clone())
-                .unwrap_or_else(|| vec!["Todo".to_string(), "In Progress".to_string()]),
+                .unwrap_or_else(|| {
+                    vec![
+                        "Todo".to_string(),
+                        "In Progress".to_string(),
+                        "Merging".to_string(),
+                        "Rework".to_string(),
+                    ]
+                }),
             terminal_states: raw
                 .tracker
                 .as_ref()

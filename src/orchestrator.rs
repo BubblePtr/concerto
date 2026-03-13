@@ -808,7 +808,12 @@ mod tests {
                 endpoint: "http://localhost".to_string(),
                 api_key: Some("token".to_string()),
                 project_slug: Some("demo".to_string()),
-                active_states: vec!["Todo".to_string(), "In Progress".to_string()],
+                active_states: vec![
+                    "Todo".to_string(),
+                    "In Progress".to_string(),
+                    "Merging".to_string(),
+                    "Rework".to_string(),
+                ],
                 terminal_states: vec!["Done".to_string()],
             },
             polling: crate::config::PollingConfig {
@@ -981,9 +986,34 @@ mod tests {
         );
         assert_eq!(
             orchestrator
+                .try_reserve_issue(&sample_issue_with_state("Human Review"), None)
+                .await,
+            ReservationDecision::Rejected
+        );
+        assert_eq!(
+            orchestrator
                 .try_reserve_issue(&sample_issue_with_state("Done"), None)
                 .await,
             ReservationDecision::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_accepts_merging_and_rework_states() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+
+        assert_eq!(
+            orchestrator
+                .try_reserve_issue(&sample_issue_with_state("Merging"), None)
+                .await,
+            ReservationDecision::Reserved
+        );
+        orchestrator.release_claim("issue-1").await;
+        assert_eq!(
+            orchestrator
+                .try_reserve_issue(&sample_issue_with_state("Rework"), None)
+                .await,
+            ReservationDecision::Reserved
         );
     }
 
@@ -1161,6 +1191,32 @@ mod tests {
         assert!(state.claimed.contains(&issue.id));
         assert_eq!(retry.attempt, 3);
         assert_eq!(retry.error.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn retry_dispatch_releases_claim_when_issue_is_no_longer_active() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        *orchestrator.inner.tracker.lock().await = Arc::new(MissingIssueTracker);
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert("issue-1".to_string());
+        }
+
+        orchestrator
+            .try_dispatch_retry(RetryEntry {
+                issue_id: "issue-1".to_string(),
+                identifier: "ABC-1".to_string(),
+                attempt: 1,
+                due_at: Instant::now(),
+                error: None,
+            })
+            .await;
+
+        let state = orchestrator.inner.state.lock().await;
+        assert!(!state.claimed.contains("issue-1"));
+        assert!(!state.retry_attempts.contains_key("issue-1"));
+        assert!(!state.running.contains_key("issue-1"));
     }
 
     #[tokio::test]

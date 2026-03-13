@@ -28,6 +28,20 @@ pub enum AppError {
     LinearApiStatus(String),
     #[error("linear_graphql_errors: {0}")]
     LinearGraphqlErrors(String),
+    #[error("comment_create_failed")]
+    CommentCreateFailed,
+    #[error("issue_update_failed")]
+    IssueUpdateFailed,
+    #[error("state_not_found")]
+    StateNotFound,
+    #[error("linear_graphql_invalid_input")]
+    LinearGraphqlInvalidInput,
+    #[error("linear_graphql_missing_query")]
+    LinearGraphqlMissingQuery,
+    #[error("linear_graphql_invalid_variables")]
+    LinearGraphqlInvalidVariables,
+    #[error("linear_graphql_multiple_operations")]
+    LinearGraphqlMultipleOperations,
     #[error("linear_unknown_payload: {0}")]
     LinearUnknownPayload(String),
     #[error("linear_missing_end_cursor")]

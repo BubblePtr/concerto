@@ -18,6 +18,7 @@ use tracing::debug;
 
 use crate::{
     config::ServiceConfig,
+    dynamic_tool::{DynamicToolExecutor, supports_tool},
     domain::{Issue, LiveSession},
     error::{AppError, AppResult},
     tracker::DynTrackerClient,
@@ -52,6 +53,7 @@ impl AgentRunner {
         } else {
             render_prompt(&config.prompt_template, &issue, attempt)?
         };
+        let dynamic_tool_executor = DynamicToolExecutor::new(self.tracker.clone());
 
         let mut child = spawn_codex(&config, workspace_path)?;
         {
@@ -71,8 +73,8 @@ impl AgentRunner {
                     "id": 1,
                     "method": "initialize",
                     "params": {
+                        "capabilities": { "experimentalApi": true },
                         "clientInfo": { "name": "concerto", "version": env!("CARGO_PKG_VERSION") },
-                        "capabilities": {}
                     }
                 }),
             )
@@ -102,6 +104,7 @@ impl AgentRunner {
                         "approvalPolicy": config.codex.approval_policy,
                         "sandbox": config.codex.thread_sandbox,
                         "cwd": workspace_path,
+                        "dynamicTools": DynamicToolExecutor::tool_specs(),
                     }
                 }),
             )
@@ -188,6 +191,7 @@ impl AgentRunner {
                     turn_deadline,
                     live_session.clone(),
                     &cancellation,
+                    dynamic_tool_executor.clone(),
                 )
                 .await?;
                 if !turn_finished {
@@ -297,6 +301,7 @@ async fn stream_turn<W>(
     turn_deadline: Instant,
     live_session: Arc<Mutex<LiveSession>>,
     cancellation: &CancellationToken,
+    dynamic_tool_executor: DynamicToolExecutor,
 ) -> AppResult<bool>
 where
     W: AsyncWriteExt + Unpin,
@@ -336,9 +341,19 @@ where
                 }
                 "item/tool/requestUserInput" => return Err(AppError::TurnInputRequired),
                 "item/tool/call" => {
-                    auto_reply_to_tool_call(writer, &payload).await?;
+                    handle_dynamic_tool_call(
+                        writer,
+                        &payload,
+                        &dynamic_tool_executor,
+                        live_session.clone(),
+                    )
+                    .await?;
                 }
-                "item/tool/requestApproval" => {
+                "item/tool/requestApproval"
+                | "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "execCommandApproval"
+                | "applyPatchApproval" => {
                     auto_approve(writer, &payload).await?;
                 }
                 _ => {}
@@ -394,6 +409,7 @@ async fn auto_approve<W>(writer: &mut W, payload: &Value) -> AppResult<()>
 where
     W: AsyncWriteExt + Unpin,
 {
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or_default();
     let approval_id = payload
         .get("id")
         .cloned()
@@ -404,38 +420,79 @@ where
                 .cloned()
         })
         .unwrap_or(Value::Null);
-    send_json_line(
-        writer,
-        &json!({ "id": approval_id, "result": { "approved": true } }),
-    )
-    .await
+    let response = match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "id": approval_id, "result": { "decision": "acceptForSession" } })
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            json!({ "id": approval_id, "result": { "decision": "approved_for_session" } })
+        }
+        _ => json!({ "id": approval_id, "result": { "approved": true } }),
+    };
+    send_json_line(writer, &response).await
 }
 
-async fn auto_reply_to_tool_call<W>(writer: &mut W, payload: &Value) -> AppResult<()>
+async fn handle_dynamic_tool_call<W>(
+    writer: &mut W,
+    payload: &Value,
+    dynamic_tool_executor: &DynamicToolExecutor,
+    live_session: Arc<Mutex<LiveSession>>,
+) -> AppResult<()>
 where
     W: AsyncWriteExt + Unpin,
 {
-    let tool_id = payload
-        .get("id")
-        .cloned()
-        .or_else(|| {
-            payload
-                .get("params")
-                .and_then(|params| params.get("id"))
-                .cloned()
-        })
-        .unwrap_or(Value::Null);
+    let tool_id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let params = payload.get("params").cloned().unwrap_or(Value::Null);
+    let tool_name = tool_call_name(&params);
+    let result = dynamic_tool_executor
+        .execute(tool_name.as_deref(), tool_call_arguments(&params))
+        .await;
+
     send_json_line(
         writer,
         &json!({
             "id": tool_id,
-            "result": {
-                "success": false,
-                "error": "unsupported_tool_call"
-            }
+            "result": result
         }),
     )
-    .await
+    .await?;
+
+    let event = match tool_name.as_deref() {
+        None => "dynamic_tool/unsupported",
+        Some(name) if !supports_tool(name) => "dynamic_tool/unsupported",
+        Some(_) if result.get("success").and_then(Value::as_bool) == Some(true) => {
+            "dynamic_tool/completed"
+        }
+        Some(_) => "dynamic_tool/failed",
+    };
+    let message = tool_name.unwrap_or_else(|| "unknown".to_string());
+    record_local_event(live_session, event, Some(message)).await;
+    Ok(())
+}
+
+fn tool_call_name(params: &Value) -> Option<String> {
+    params
+        .get("tool")
+        .or_else(|| params.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn tool_call_arguments(params: &Value) -> Value {
+    params.get("arguments").cloned().unwrap_or_else(|| json!({}))
+}
+
+async fn record_local_event(
+    live_session: Arc<Mutex<LiveSession>>,
+    event: &str,
+    message: Option<String>,
+) {
+    let mut session = live_session.lock().await;
+    session.last_codex_event = Some(event.to_string());
+    session.last_codex_timestamp = Some(OffsetDateTime::now_utc());
+    session.last_codex_message = message;
 }
 
 async fn next_protocol_line(

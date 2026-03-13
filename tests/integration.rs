@@ -21,6 +21,30 @@ use concerto::{
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex};
 
+#[derive(Clone)]
+struct GraphqlTracker {
+    response: Value,
+}
+
+#[async_trait::async_trait]
+impl TrackerClient for GraphqlTracker {
+    async fn fetch_candidate_issues(&self) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
+        Ok(Vec::new())
+    }
+
+    async fn fetch_issues_by_states(&self, _state_names: &[String]) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
+        Ok(Vec::new())
+    }
+
+    async fn fetch_issue_states_by_ids(&self, _issue_ids: &[String]) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
+        Ok(Vec::new())
+    }
+
+    async fn graphql(&self, _query: &str, _variables: Value) -> concerto::error::AppResult<Value> {
+        Ok(self.response.clone())
+    }
+}
+
 #[tokio::test]
 async fn agent_runner_handles_approval_and_continuation() {
     let temp = tempfile::tempdir().unwrap();
@@ -68,6 +92,8 @@ async fn agent_runner_handles_approval_and_continuation() {
     );
     assert!(log.contains("\"method\":\"initialize\""));
     assert!(log.contains("\"method\":\"thread/start\""));
+    assert!(log.contains("\"dynamicTools\":["));
+    assert!(log.contains("\"name\":\"linear_graphql\""));
     assert_eq!(log.matches("\"method\":\"turn/start\"").count(), 2);
     assert!(log.contains("\"approved\":true"));
 
@@ -75,6 +101,114 @@ async fn agent_runner_handles_approval_and_continuation() {
     assert_eq!(session.turn_count, 2);
     assert_eq!(session.session_id.as_deref(), Some("thread-1-turn-2"));
     assert_eq!(session.codex_total_tokens, 30);
+}
+
+#[tokio::test]
+async fn agent_runner_executes_supported_dynamic_tool_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let config = Arc::new(service_config(
+        fake_codex_command(&script_path, &log_path, &pwd_path, "tool_call_then_complete"),
+        temp.path(),
+    ));
+    let runner = AgentRunner::new(Arc::new(GraphqlTracker {
+        response: json!({"data": {"viewer": {"id": "viewer-1"}}}),
+    }));
+
+    runner
+        .run_attempt(
+            config,
+            sample_issue("Todo"),
+            None,
+            &workspace,
+            Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let log = std::fs::read_to_string(log_path).unwrap();
+    assert!(log.contains("\"success\":true"));
+    assert!(log.contains("viewer-1"));
+}
+
+#[tokio::test]
+async fn agent_runner_rejects_unknown_dynamic_tool_without_stalling() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let log_path = temp.path().join("codex.log");
+    let pwd_path = temp.path().join("codex.pwd");
+    let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+    let config = Arc::new(service_config(
+        fake_codex_command(&script_path, &log_path, &pwd_path, "unsupported_tool_call_then_complete"),
+        temp.path(),
+    ));
+    let runner = AgentRunner::new(Arc::new(GraphqlTracker {
+        response: json!({"data": {"viewer": {"id": "viewer-1"}}}),
+    }));
+
+    runner
+        .run_attempt(
+            config,
+            sample_issue("Todo"),
+            None,
+            &workspace,
+            Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let log = std::fs::read_to_string(log_path).unwrap();
+    assert!(log.contains("Unsupported dynamic tool"));
+    assert!(log.contains("\"success\":false"));
+}
+
+#[tokio::test]
+async fn agent_runner_auto_approves_command_and_file_change_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    for mode in ["command_approval_then_complete", "file_change_approval_then_complete"] {
+        let log_path = temp.path().join(format!("{mode}.log"));
+        let pwd_path = temp.path().join(format!("{mode}.pwd"));
+        let script_path = write_fake_codex_script(temp.path()).unwrap();
+
+        let config = Arc::new(service_config(
+            fake_codex_command(&script_path, &log_path, &pwd_path, mode),
+            temp.path(),
+        ));
+        let runner = AgentRunner::new(Arc::new(SequencedTracker {
+            issue: sample_issue("Todo"),
+            states: vec!["Done".to_string()],
+            calls: AtomicUsize::new(0),
+        }));
+
+        runner
+            .run_attempt(
+                config,
+                sample_issue("Todo"),
+                None,
+                &workspace,
+                Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let log = std::fs::read_to_string(log_path).unwrap();
+        assert!(log.contains("\"decision\":\"acceptForSession\""));
+    }
 }
 
 #[tokio::test]
@@ -437,6 +571,153 @@ async fn linear_tracker_returns_graphql_errors() {
 }
 
 #[tokio::test]
+async fn linear_tracker_graphql_preserves_top_level_errors_for_tool_calls() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_errors_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let payload = client
+        .graphql("query Viewer { viewer { id } }", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(payload["errors"][0]["message"], json!("boom"));
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn linear_tracker_create_comment_and_update_issue_state_succeed() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_mutation_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    client.create_comment("issue-1", "hello").await.unwrap();
+    client
+        .update_issue_state("issue-1", "Human Review")
+        .await
+        .unwrap();
+
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0]["query"].as_str().unwrap().contains("commentCreate"));
+    assert_eq!(requests[0]["variables"]["body"], json!("hello"));
+    assert!(requests[1]["query"].as_str().unwrap().contains("ResolveStateId"));
+    assert!(requests[2]["query"].as_str().unwrap().contains("issueUpdate"));
+    assert_eq!(requests[2]["variables"]["stateId"], json!("state-human-review"));
+}
+
+#[tokio::test]
+async fn linear_tracker_update_issue_state_returns_state_not_found() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_missing_state_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let error = client
+        .update_issue_state("issue-1", "Human Review")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, concerto::error::AppError::StateNotFound));
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn linear_tracker_returns_mutation_failures() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_mutation_failure_handler))
+        .with_state(LinearState {
+            requests: requests.clone(),
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let comment_error = client.create_comment("issue-1", "hello").await.unwrap_err();
+    assert!(matches!(
+        comment_error,
+        concerto::error::AppError::CommentCreateFailed
+    ));
+
+    let state_error = client
+        .update_issue_state("issue-1", "Human Review")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        state_error,
+        concerto::error::AppError::IssueUpdateFailed
+    ));
+}
+
+#[tokio::test]
 async fn linear_tracker_returns_http_status_errors() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
@@ -633,6 +914,88 @@ async fn linear_status_handler(
     )
 }
 
+async fn linear_mutation_handler(
+    State(state): State<LinearState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    state.requests.lock().await.push(payload.clone());
+    let query = payload.get("query").and_then(Value::as_str).unwrap_or_default();
+
+    if query.contains("commentCreate") {
+        return Json(json!({
+            "data": { "commentCreate": { "success": true } }
+        }));
+    }
+
+    if query.contains("ResolveStateId") {
+        return Json(json!({
+            "data": {
+                "issue": {
+                    "team": {
+                        "states": {
+                            "nodes": [{ "id": "state-human-review" }]
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    Json(json!({
+        "data": { "issueUpdate": { "success": true } }
+    }))
+}
+
+async fn linear_missing_state_handler(
+    State(state): State<LinearState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    state.requests.lock().await.push(payload);
+    Json(json!({
+        "data": {
+            "issue": {
+                "team": {
+                    "states": {
+                        "nodes": []
+                    }
+                }
+            }
+        }
+    }))
+}
+
+async fn linear_mutation_failure_handler(
+    State(state): State<LinearState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    state.requests.lock().await.push(payload.clone());
+    let query = payload.get("query").and_then(Value::as_str).unwrap_or_default();
+
+    if query.contains("commentCreate") {
+        return Json(json!({
+            "data": { "commentCreate": { "success": false } }
+        }));
+    }
+
+    if query.contains("ResolveStateId") {
+        return Json(json!({
+            "data": {
+                "issue": {
+                    "team": {
+                        "states": {
+                            "nodes": [{ "id": "state-human-review" }]
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    Json(json!({
+        "data": { "issueUpdate": { "success": false } }
+    }))
+}
+
 fn linear_issue(id: &str, identifier: &str, state: &str) -> Value {
     json!({
         "id": id,
@@ -658,7 +1021,12 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
             endpoint: "http://localhost".to_string(),
             api_key: Some("token".to_string()),
             project_slug: Some("demo".to_string()),
-            active_states: vec!["Todo".to_string(), "In Progress".to_string()],
+            active_states: vec![
+                "Todo".to_string(),
+                "In Progress".to_string(),
+                "Merging".to_string(),
+                "Rework".to_string(),
+            ],
             terminal_states: vec!["Done".to_string()],
         },
         polling: PollingConfig {
@@ -776,6 +1144,30 @@ set -eu
           output_tokens=$((turn_count * 5))
           total_tokens=$((input_tokens + output_tokens))
           printf '{"method":"thread/tokenUsage/updated","params":{"usage":{"input_tokens":%s,"output_tokens":%s,"total_tokens":%s}}}\n' "$input_tokens" "$output_tokens" "$total_tokens"
+          printf '{"method":"turn/completed","params":{"message":"done"}}\n'
+          ;;
+        command_approval_then_complete)
+          printf '{"method":"item/commandExecution/requestApproval","id":"approval-1","params":{"command":"git status","cwd":"/tmp"}}\n'
+          IFS= read -r approval_line
+          printf '%s\n' "$approval_line" >> "$FAKE_CODEX_LOG"
+          printf '{"method":"turn/completed","params":{"message":"done"}}\n'
+          ;;
+        file_change_approval_then_complete)
+          printf '{"method":"item/fileChange/requestApproval","id":"approval-2","params":{"fileChangeCount":2}}\n'
+          IFS= read -r approval_line
+          printf '%s\n' "$approval_line" >> "$FAKE_CODEX_LOG"
+          printf '{"method":"turn/completed","params":{"message":"done"}}\n'
+          ;;
+        tool_call_then_complete)
+          printf '{"method":"item/tool/call","id":"tool-1","params":{"name":"linear_graphql","arguments":{"query":"query Viewer { viewer { id } }","variables":{"includeTeams":false}}}}\n'
+          IFS= read -r tool_line
+          printf '%s\n' "$tool_line" >> "$FAKE_CODEX_LOG"
+          printf '{"method":"turn/completed","params":{"message":"done"}}\n'
+          ;;
+        unsupported_tool_call_then_complete)
+          printf '{"method":"item/tool/call","id":"tool-2","params":{"tool":"some_tool","arguments":{}}}\n'
+          IFS= read -r tool_line
+          printf '%s\n' "$tool_line" >> "$FAKE_CODEX_LOG"
           printf '{"method":"turn/completed","params":{"message":"done"}}\n'
           ;;
         input_required)

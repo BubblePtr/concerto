@@ -16,6 +16,21 @@ pub trait TrackerClient: Send + Sync {
     async fn fetch_candidate_issues(&self) -> AppResult<Vec<Issue>>;
     async fn fetch_issues_by_states(&self, state_names: &[String]) -> AppResult<Vec<Issue>>;
     async fn fetch_issue_states_by_ids(&self, issue_ids: &[String]) -> AppResult<Vec<Issue>>;
+    async fn create_comment(&self, _issue_id: &str, _body: &str) -> AppResult<()> {
+        Err(AppError::Config(
+            "tracker create_comment is not implemented".to_string(),
+        ))
+    }
+    async fn update_issue_state(&self, _issue_id: &str, _state_name: &str) -> AppResult<()> {
+        Err(AppError::Config(
+            "tracker update_issue_state is not implemented".to_string(),
+        ))
+    }
+    async fn graphql(&self, _query: &str, _variables: Value) -> AppResult<Value> {
+        Err(AppError::Config(
+            "tracker graphql is not implemented".to_string(),
+        ))
+    }
 }
 
 pub type DynTrackerClient = Arc<dyn TrackerClient>;
@@ -41,7 +56,7 @@ impl LinearTrackerClient {
         Ok(Self { config, http })
     }
 
-    async fn post_query(&self, query: &str, variables: Value) -> AppResult<Value> {
+    async fn post_graphql(&self, query: &str, variables: Value) -> AppResult<Value> {
         let token = self
             .config
             .api_key
@@ -67,9 +82,6 @@ impl LinearTrackerClient {
         }
 
         let payload: Value = serde_json::from_str(&body)?;
-        if let Some(errors) = payload.get("errors") {
-            return Err(AppError::LinearGraphqlErrors(errors.to_string()));
-        }
         Ok(payload)
     }
 
@@ -78,6 +90,14 @@ impl LinearTrackerClient {
             .project_slug
             .as_deref()
             .ok_or(AppError::MissingTrackerProjectSlug)
+    }
+
+    async fn post_query(&self, query: &str, variables: Value) -> AppResult<Value> {
+        let payload = self.post_graphql(query, variables).await?;
+        if let Some(errors) = payload.get("errors") {
+            return Err(AppError::LinearGraphqlErrors(errors.to_string()));
+        }
+        Ok(payload)
     }
 }
 
@@ -285,6 +305,95 @@ query IssueStatesByIds($ids: [ID!]!) {
         }
 
         Ok(issues)
+    }
+
+    async fn create_comment(&self, issue_id: &str, body: &str) -> AppResult<()> {
+        let payload = self
+            .post_query(
+                r#"
+mutation CreateComment($issueId: String!, $body: String!) {
+  commentCreate(input: { issueId: $issueId, body: $body }) {
+    success
+  }
+}
+"#,
+                json!({ "issueId": issue_id, "body": body }),
+            )
+            .await?;
+
+        if payload
+            .get("data")
+            .and_then(|value| value.get("commentCreate"))
+            .and_then(|value| value.get("success"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            Ok(())
+        } else {
+            Err(AppError::CommentCreateFailed)
+        }
+    }
+
+    async fn update_issue_state(&self, issue_id: &str, state_name: &str) -> AppResult<()> {
+        let payload = self
+            .post_query(
+                r#"
+query ResolveStateId($issueId: String!, $stateName: String!) {
+  issue(id: $issueId) {
+    team {
+      states(filter: { name: { eq: $stateName } }, first: 1) {
+        nodes {
+          id
+        }
+      }
+    }
+  }
+}
+"#,
+                json!({ "issueId": issue_id, "stateName": state_name }),
+            )
+            .await?;
+
+        let state_id = payload
+            .get("data")
+            .and_then(|value| value.get("issue"))
+            .and_then(|value| value.get("team"))
+            .and_then(|value| value.get("states"))
+            .and_then(|value| value.get("nodes"))
+            .and_then(Value::as_array)
+            .and_then(|nodes| nodes.first())
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .ok_or(AppError::StateNotFound)?;
+
+        let payload = self
+            .post_query(
+                r#"
+mutation UpdateIssueState($issueId: String!, $stateId: String!) {
+  issueUpdate(id: $issueId, input: { stateId: $stateId }) {
+    success
+  }
+}
+"#,
+                json!({ "issueId": issue_id, "stateId": state_id }),
+            )
+            .await?;
+
+        if payload
+            .get("data")
+            .and_then(|value| value.get("issueUpdate"))
+            .and_then(|value| value.get("success"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            Ok(())
+        } else {
+            Err(AppError::IssueUpdateFailed)
+        }
+    }
+
+    async fn graphql(&self, query: &str, variables: Value) -> AppResult<Value> {
+        self.post_graphql(query, variables).await
     }
 }
 
