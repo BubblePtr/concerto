@@ -88,7 +88,8 @@ fn normalize_query_and_variables(query: String, variables: Value) -> AppResult<(
         return Err(AppError::LinearGraphqlInvalidVariables);
     }
 
-    let document = parse_query::<String>(&query).map_err(|_| AppError::LinearGraphqlInvalidInput)?;
+    let document =
+        parse_query::<String>(&query).map_err(|_| AppError::LinearGraphqlInvalidInput)?;
     let operation_count = document
         .definitions
         .iter()
@@ -238,10 +239,17 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_tool_returns_failure_payload() {
-        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker { response: GraphqlResponse::Ok(json!({})) }));
+        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker {
+            response: GraphqlResponse::Ok(json!({})),
+        }));
         let result = executor.execute(Some("not_real"), json!({})).await;
         assert_eq!(result["success"], Value::Bool(false));
-        assert!(result["output"].as_str().unwrap().contains("Unsupported dynamic tool"));
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("Unsupported dynamic tool")
+        );
     }
 
     #[tokio::test]
@@ -250,22 +258,34 @@ mod tests {
             response: GraphqlResponse::Ok(json!({"data": {"viewer": {"id": "1"}}})),
         }));
         let result = executor
-            .execute(Some("linear_graphql"), Value::String("query Viewer { viewer { id } }".to_string()))
+            .execute(
+                Some("linear_graphql"),
+                Value::String("query Viewer { viewer { id } }".to_string()),
+            )
             .await;
         assert_eq!(result["success"], Value::Bool(true));
     }
 
     #[tokio::test]
     async fn linear_graphql_rejects_missing_query() {
-        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker { response: GraphqlResponse::Ok(json!({})) }));
+        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker {
+            response: GraphqlResponse::Ok(json!({})),
+        }));
         let result = executor.execute(Some("linear_graphql"), json!({})).await;
         assert_eq!(result["success"], Value::Bool(false));
-        assert!(result["output"].as_str().unwrap().contains("requires a non-empty `query` string"));
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("requires a non-empty `query` string")
+        );
     }
 
     #[tokio::test]
     async fn linear_graphql_rejects_invalid_variables() {
-        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker { response: GraphqlResponse::Ok(json!({})) }));
+        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker {
+            response: GraphqlResponse::Ok(json!({})),
+        }));
         let result = executor
             .execute(
                 Some("linear_graphql"),
@@ -273,12 +293,19 @@ mod tests {
             )
             .await;
         assert_eq!(result["success"], Value::Bool(false));
-        assert!(result["output"].as_str().unwrap().contains("must be a JSON object"));
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("must be a JSON object")
+        );
     }
 
     #[tokio::test]
     async fn linear_graphql_rejects_multiple_operations() {
-        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker { response: GraphqlResponse::Ok(json!({})) }));
+        let executor = DynamicToolExecutor::new(Arc::new(GraphqlTracker {
+            response: GraphqlResponse::Ok(json!({})),
+        }));
         let result = executor
             .execute(
                 Some("linear_graphql"),
@@ -286,7 +313,12 @@ mod tests {
             )
             .await;
         assert_eq!(result["success"], Value::Bool(false));
-        assert!(result["output"].as_str().unwrap().contains("exactly one GraphQL operation"));
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("exactly one GraphQL operation")
+        );
     }
 
     #[tokio::test]
@@ -295,7 +327,10 @@ mod tests {
             response: GraphqlResponse::Ok(json!({"errors": [{"message": "boom"}]})),
         }));
         let result = executor
-            .execute(Some("linear_graphql"), json!({"query": "query Viewer { viewer { id } }"}))
+            .execute(
+                Some("linear_graphql"),
+                json!({"query": "query Viewer { viewer { id } }"}),
+            )
             .await;
         assert_eq!(result["success"], Value::Bool(false));
         assert!(result["output"].as_str().unwrap().contains("boom"));
@@ -307,9 +342,17 @@ mod tests {
             response: GraphqlResponse::Transport,
         }));
         let result = executor
-            .execute(Some("linear_graphql"), json!({"query": "query Viewer { viewer { id } }"}))
+            .execute(
+                Some("linear_graphql"),
+                json!({"query": "query Viewer { viewer { id } }"}),
+            )
             .await;
         assert_eq!(result["success"], Value::Bool(false));
-        assert!(result["output"].as_str().unwrap().contains("before receiving a successful response"));
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("before receiving a successful response")
+        );
     }
 }

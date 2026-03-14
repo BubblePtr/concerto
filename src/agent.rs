@@ -18,12 +18,14 @@ use tracing::debug;
 
 use crate::{
     config::ServiceConfig,
+    domain::{Issue, LiveSession, RecentEvent},
     dynamic_tool::{DynamicToolExecutor, supports_tool},
-    domain::{Issue, LiveSession},
     error::{AppError, AppResult},
     tracker::DynTrackerClient,
     workflow::render_prompt,
 };
+
+const RECENT_EVENT_CAPACITY: usize = 50;
 
 #[derive(Clone)]
 pub struct AgentRunner {
@@ -368,8 +370,9 @@ async fn process_async_message(
 ) -> AppResult<()> {
     let mut session = live_session.lock().await;
     if let Some(method) = payload.get("method").and_then(Value::as_str) {
+        let now = OffsetDateTime::now_utc();
         session.last_codex_event = Some(method.to_string());
-        session.last_codex_timestamp = Some(OffsetDateTime::now_utc());
+        session.last_codex_timestamp = Some(now);
         session.last_codex_message = payload
             .get("params")
             .and_then(|params| params.get("message"))
@@ -381,8 +384,19 @@ async fn process_async_message(
             .and_then(|params| params.get("rateLimits"))
             .cloned()
         {
+            session.last_rate_limits = Some(rate_limits.clone());
             session.last_codex_message = Some(rate_limits.to_string());
         }
+        let recent_message = session.last_codex_message.clone();
+
+        push_recent_event(
+            &mut session,
+            RecentEvent {
+                at: now,
+                event: method.to_string(),
+                message: recent_message,
+            },
+        );
 
         if let Some(usage) = extract_absolute_usage(payload) {
             let delta_input = usage
@@ -409,7 +423,10 @@ async fn auto_approve<W>(writer: &mut W, payload: &Value) -> AppResult<()>
 where
     W: AsyncWriteExt + Unpin,
 {
-    let method = payload.get("method").and_then(Value::as_str).unwrap_or_default();
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let approval_id = payload
         .get("id")
         .cloned()
@@ -481,7 +498,10 @@ fn tool_call_name(params: &Value) -> Option<String> {
 }
 
 fn tool_call_arguments(params: &Value) -> Value {
-    params.get("arguments").cloned().unwrap_or_else(|| json!({}))
+    params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}))
 }
 
 async fn record_local_event(
@@ -490,9 +510,25 @@ async fn record_local_event(
     message: Option<String>,
 ) {
     let mut session = live_session.lock().await;
+    let now = OffsetDateTime::now_utc();
     session.last_codex_event = Some(event.to_string());
-    session.last_codex_timestamp = Some(OffsetDateTime::now_utc());
-    session.last_codex_message = message;
+    session.last_codex_timestamp = Some(now);
+    session.last_codex_message = message.clone();
+    push_recent_event(
+        &mut session,
+        RecentEvent {
+            at: now,
+            event: event.to_string(),
+            message,
+        },
+    );
+}
+
+fn push_recent_event(session: &mut LiveSession, event: RecentEvent) {
+    if session.recent_events.len() >= RECENT_EVENT_CAPACITY {
+        session.recent_events.pop_front();
+    }
+    session.recent_events.push_back(event);
 }
 
 async fn next_protocol_line(
@@ -596,6 +632,8 @@ pub fn extract_absolute_usage(payload: &Value) -> Option<crate::domain::TokenUsa
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use serde_json::json;
 
     use super::*;
@@ -614,5 +652,67 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(usage.total_tokens, 14);
+    }
+
+    #[tokio::test]
+    async fn local_events_keep_recent_ring_buffer() {
+        let session = Arc::new(Mutex::new(LiveSession {
+            recent_events: VecDeque::new(),
+            ..LiveSession::default()
+        }));
+
+        for index in 0..55 {
+            record_local_event(session.clone(), &format!("event-{index}"), None).await;
+        }
+
+        let snapshot = session.lock().await.clone();
+        assert_eq!(snapshot.recent_events.len(), 50);
+        assert_eq!(
+            snapshot
+                .recent_events
+                .front()
+                .map(|event| event.event.as_str()),
+            Some("event-5")
+        );
+        assert_eq!(
+            snapshot
+                .recent_events
+                .back()
+                .map(|event| event.event.as_str()),
+            Some("event-54")
+        );
+    }
+
+    #[tokio::test]
+    async fn async_messages_record_recent_events_and_rate_limits() {
+        let session = Arc::new(Mutex::new(LiveSession::default()));
+        process_async_message(
+            &json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "message": "Working",
+                    "rateLimits": {"remaining": 12},
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "total_tokens": 15
+                    }
+                }
+            }),
+            session.clone(),
+        )
+        .await
+        .unwrap();
+
+        let snapshot = session.lock().await.clone();
+        assert_eq!(
+            snapshot
+                .recent_events
+                .back()
+                .map(|event| event.event.as_str()),
+            Some("thread/tokenUsage/updated")
+        );
+        assert_eq!(snapshot.codex_total_tokens, 15);
+        assert_eq!(snapshot.last_rate_limits, Some(json!({"remaining": 12})));
     }
 }

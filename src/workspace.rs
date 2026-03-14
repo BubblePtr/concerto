@@ -337,7 +337,9 @@ mod tests {
         fs::create_dir_all(&workspace.path).unwrap();
 
         let err = manager.before_run(&workspace).await.unwrap_err();
-        assert!(matches!(err, AppError::HookFailed(message) if message.contains("before_run: fail")));
+        assert!(
+            matches!(err, AppError::HookFailed(message) if message.contains("before_run: fail"))
+        );
     }
 
     #[tokio::test]

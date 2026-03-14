@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 async-trait = "0.1.88"
+axum = "0.8.4"
 clap = { version = "4.5.39", features = ["derive", "env"] }
 futures = "0.3.31"
 graphql-parser = "0.4.1"
@@ -24,5 +25,4 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "jso
 uuid = { version = "1.16.0", features = ["v4"] }
 
 [dev-dependencies]
-axum = "0.8.4"
 tempfile = "3.19.1"

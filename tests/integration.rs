@@ -28,15 +28,23 @@ struct GraphqlTracker {
 
 #[async_trait::async_trait]
 impl TrackerClient for GraphqlTracker {
-    async fn fetch_candidate_issues(&self) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
+    async fn fetch_candidate_issues(
+        &self,
+    ) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
         Ok(Vec::new())
     }
 
-    async fn fetch_issues_by_states(&self, _state_names: &[String]) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
+    async fn fetch_issues_by_states(
+        &self,
+        _state_names: &[String],
+    ) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
         Ok(Vec::new())
     }
 
-    async fn fetch_issue_states_by_ids(&self, _issue_ids: &[String]) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
+    async fn fetch_issue_states_by_ids(
+        &self,
+        _issue_ids: &[String],
+    ) -> concerto::error::AppResult<Vec<concerto::domain::Issue>> {
         Ok(Vec::new())
     }
 
@@ -114,7 +122,12 @@ async fn agent_runner_executes_supported_dynamic_tool_calls() {
     let script_path = write_fake_codex_script(temp.path()).unwrap();
 
     let config = Arc::new(service_config(
-        fake_codex_command(&script_path, &log_path, &pwd_path, "tool_call_then_complete"),
+        fake_codex_command(
+            &script_path,
+            &log_path,
+            &pwd_path,
+            "tool_call_then_complete",
+        ),
         temp.path(),
     ));
     let runner = AgentRunner::new(Arc::new(GraphqlTracker {
@@ -149,7 +162,12 @@ async fn agent_runner_rejects_unknown_dynamic_tool_without_stalling() {
     let script_path = write_fake_codex_script(temp.path()).unwrap();
 
     let config = Arc::new(service_config(
-        fake_codex_command(&script_path, &log_path, &pwd_path, "unsupported_tool_call_then_complete"),
+        fake_codex_command(
+            &script_path,
+            &log_path,
+            &pwd_path,
+            "unsupported_tool_call_then_complete",
+        ),
         temp.path(),
     ));
     let runner = AgentRunner::new(Arc::new(GraphqlTracker {
@@ -179,7 +197,10 @@ async fn agent_runner_auto_approves_command_and_file_change_requests() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    for mode in ["command_approval_then_complete", "file_change_approval_then_complete"] {
+    for mode in [
+        "command_approval_then_complete",
+        "file_change_approval_then_complete",
+    ] {
         let log_path = temp.path().join(format!("{mode}.log"));
         let pwd_path = temp.path().join(format!("{mode}.pwd"));
         let script_path = write_fake_codex_script(temp.path()).unwrap();
@@ -362,10 +383,7 @@ async fn agent_runner_returns_response_error_for_missing_fields() {
         .await
         .unwrap_err();
 
-    assert!(matches!(
-        error,
-        concerto::error::AppError::ResponseError(_)
-    ));
+    assert!(matches!(error, concerto::error::AppError::ResponseError(_)));
 }
 
 #[tokio::test]
@@ -379,7 +397,13 @@ async fn agent_runner_returns_turn_cancelled_when_cancellation_is_triggered() {
     let script_path = write_fake_codex_script(temp.path()).unwrap();
 
     let config = Arc::new(service_config(
-        fake_codex_command_with_exit_marker(&script_path, &log_path, &pwd_path, "never_complete", None),
+        fake_codex_command_with_exit_marker(
+            &script_path,
+            &log_path,
+            &pwd_path,
+            "never_complete",
+            None,
+        ),
         temp.path(),
     ));
     let runner = AgentRunner::new(Arc::new(SequencedTracker {
@@ -636,11 +660,29 @@ async fn linear_tracker_create_comment_and_update_issue_state_succeed() {
 
     let requests = requests.lock().await;
     assert_eq!(requests.len(), 3);
-    assert!(requests[0]["query"].as_str().unwrap().contains("commentCreate"));
+    assert!(
+        requests[0]["query"]
+            .as_str()
+            .unwrap()
+            .contains("commentCreate")
+    );
     assert_eq!(requests[0]["variables"]["body"], json!("hello"));
-    assert!(requests[1]["query"].as_str().unwrap().contains("ResolveStateId"));
-    assert!(requests[2]["query"].as_str().unwrap().contains("issueUpdate"));
-    assert_eq!(requests[2]["variables"]["stateId"], json!("state-human-review"));
+    assert!(
+        requests[1]["query"]
+            .as_str()
+            .unwrap()
+            .contains("ResolveStateId")
+    );
+    assert!(
+        requests[2]["query"]
+            .as_str()
+            .unwrap()
+            .contains("issueUpdate")
+    );
+    assert_eq!(
+        requests[2]["variables"]["stateId"],
+        json!("state-human-review")
+    );
 }
 
 #[tokio::test]
@@ -919,7 +961,10 @@ async fn linear_mutation_handler(
     Json(payload): Json<Value>,
 ) -> Json<Value> {
     state.requests.lock().await.push(payload.clone());
-    let query = payload.get("query").and_then(Value::as_str).unwrap_or_default();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
     if query.contains("commentCreate") {
         return Json(json!({
@@ -969,7 +1014,10 @@ async fn linear_mutation_failure_handler(
     Json(payload): Json<Value>,
 ) -> Json<Value> {
     state.requests.lock().await.push(payload.clone());
-    let query = payload.get("query").and_then(Value::as_str).unwrap_or_default();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
     if query.contains("commentCreate") {
         return Json(json!({
@@ -1031,6 +1079,10 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
         },
         polling: PollingConfig {
             interval: Duration::from_secs(1),
+        },
+        server: concerto::config::ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: None,
         },
         workspace: WorkspaceConfig {
             root: temp_root.join("workspaces"),

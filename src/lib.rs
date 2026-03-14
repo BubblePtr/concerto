@@ -1,10 +1,11 @@
 pub mod agent;
 pub mod config;
-pub mod dynamic_tool;
 pub mod domain;
+pub mod dynamic_tool;
 pub mod error;
 pub mod logging;
 pub mod orchestrator;
 pub mod tracker;
+pub mod web;
 pub mod workflow;
 pub mod workspace;

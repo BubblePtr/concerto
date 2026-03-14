@@ -14,13 +14,15 @@ use crate::{
     agent::AgentRunner,
     config::ServiceConfig,
     domain::{
-        Issue, LiveSession, RetryEntry, RetrySnapshot, RunningEntry, RunningSnapshot,
-        RuntimeSnapshot, RuntimeState, StopDirective, StopReason,
+        AttemptSnapshot, Issue, IssueRetrySnapshot, IssueRunningSnapshot, IssueSnapshot,
+        LiveSession, RefreshRequestResult, RetryEntry, RetrySnapshot, RunningEntry,
+        RunningSnapshot, RuntimeCounts, RuntimeSnapshot, RuntimeState, StopDirective, StopReason,
+        TokenUsage, WorkspaceSnapshot,
     },
     error::{AppError, AppResult},
     tracker::{DynTrackerClient, build_tracker_client, map_issues_by_id, sort_issues_for_dispatch},
     workflow::{load_workflow, watch_workflow},
-    workspace::WorkspaceManager,
+    workspace::{WorkspaceManager, sanitize_workspace_key},
 };
 
 enum OrchestratorEvent {
@@ -124,20 +126,58 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub async fn request_refresh(&self) {
-        let _ = self
-            .inner
-            .events_tx
-            .send(OrchestratorEvent::RefreshRequested);
+    pub async fn config(&self) -> Arc<ServiceConfig> {
+        self.inner.config.lock().await.clone()
+    }
+
+    pub async fn request_refresh(&self) -> RefreshRequestResult {
+        let requested_at = time::OffsetDateTime::now_utc();
+        let coalesced = {
+            let mut state = self.inner.state.lock().await;
+            if state.refresh_pending {
+                true
+            } else {
+                state.refresh_pending = true;
+                false
+            }
+        };
+
+        if !coalesced {
+            let _ = self
+                .inner
+                .events_tx
+                .send(OrchestratorEvent::RefreshRequested);
+        }
+
+        RefreshRequestResult {
+            queued: true,
+            coalesced,
+            requested_at,
+        }
     }
 
     pub async fn snapshot(&self) -> RuntimeSnapshot {
         let state = self.inner.state.lock().await;
         let mut running = Vec::new();
         let now = Instant::now();
+        let generated_at = time::OffsetDateTime::now_utc();
+        let mut latest_rate_limits = None;
 
         for entry in state.running.values() {
             let session = entry.live_session.lock().await.clone();
+            if session.last_rate_limits.is_some()
+                && latest_rate_limits.as_ref().is_none_or(
+                    |(current_at, _): &(
+                        Option<time::OffsetDateTime>,
+                        Option<serde_json::Value>,
+                    )| { session.last_codex_timestamp > *current_at },
+                )
+            {
+                latest_rate_limits = Some((
+                    session.last_codex_timestamp,
+                    session.last_rate_limits.clone(),
+                ));
+            }
             running.push(RunningSnapshot {
                 issue_id: entry.issue.id.clone(),
                 issue_identifier: entry.issue.identifier.clone(),
@@ -163,6 +203,7 @@ impl Orchestrator {
                 issue_id: entry.issue_id.clone(),
                 issue_identifier: entry.identifier.clone(),
                 attempt: entry.attempt,
+                due_at: instant_to_datetime(entry.due_at),
                 error: entry.error.clone(),
             })
             .collect::<Vec<_>>();
@@ -174,6 +215,11 @@ impl Orchestrator {
             .sum::<f64>();
 
         RuntimeSnapshot {
+            generated_at,
+            counts: RuntimeCounts {
+                running: running.len(),
+                retrying: retrying.len(),
+            },
             running,
             retrying,
             codex_totals: crate::domain::TokenUsageWithRuntime {
@@ -182,8 +228,95 @@ impl Orchestrator {
                 total_tokens: state.codex_totals.total_tokens,
                 seconds_running: state.codex_totals.seconds_running + active_runtime,
             },
-            rate_limits: state.codex_rate_limits.clone(),
+            rate_limits: latest_rate_limits
+                .and_then(|(_, rate_limits)| rate_limits)
+                .or_else(|| state.codex_rate_limits.clone()),
         }
+    }
+
+    pub async fn snapshot_issue(&self, issue_identifier: &str) -> Option<IssueSnapshot> {
+        let workspace_root = {
+            let config = self.inner.config.lock().await.clone();
+            config.workspace.root.clone()
+        };
+        let state = self.inner.state.lock().await;
+
+        let running_entry = state
+            .running
+            .values()
+            .find(|entry| entry.issue.identifier == issue_identifier)
+            .map(|entry| {
+                (
+                    entry.issue.clone(),
+                    entry.retry_attempt,
+                    entry.started_at,
+                    entry.workspace_path.clone(),
+                    entry.live_session.clone(),
+                )
+            });
+
+        if let Some((issue, retry_attempt, started_at, workspace_path, live_session)) =
+            running_entry
+        {
+            let session = live_session.lock().await.clone();
+            return Some(IssueSnapshot {
+                issue_identifier: issue.identifier.clone(),
+                issue_id: issue.id.clone(),
+                status: "running".to_string(),
+                workspace: WorkspaceSnapshot {
+                    path: workspace_path,
+                },
+                attempts: AttemptSnapshot {
+                    restart_count: retry_attempt.unwrap_or(0),
+                    current_retry_attempt: retry_attempt,
+                },
+                running: Some(IssueRunningSnapshot {
+                    session_id: session.session_id,
+                    turn_count: session.turn_count,
+                    state: issue.state,
+                    started_at,
+                    last_event: session.last_codex_event,
+                    last_message: session.last_codex_message,
+                    last_event_at: session.last_codex_timestamp,
+                    tokens: TokenUsage {
+                        input_tokens: session.codex_input_tokens,
+                        output_tokens: session.codex_output_tokens,
+                        total_tokens: session.codex_total_tokens,
+                    },
+                }),
+                retry: None,
+                recent_events: session.recent_events.into_iter().collect(),
+                last_error: state.last_errors.get(&issue.id).cloned(),
+            });
+        }
+
+        let retry_entry = state
+            .retry_attempts
+            .values()
+            .find(|entry| entry.identifier == issue_identifier)
+            .cloned()?;
+        let workspace_path = workspace_root.join(sanitize_workspace_key(&retry_entry.identifier));
+
+        Some(IssueSnapshot {
+            issue_identifier: retry_entry.identifier.clone(),
+            issue_id: retry_entry.issue_id.clone(),
+            status: "retrying".to_string(),
+            workspace: WorkspaceSnapshot {
+                path: workspace_path,
+            },
+            attempts: AttemptSnapshot {
+                restart_count: retry_entry.attempt,
+                current_retry_attempt: Some(retry_entry.attempt),
+            },
+            running: None,
+            retry: Some(IssueRetrySnapshot {
+                attempt: retry_entry.attempt,
+                due_at: instant_to_datetime(retry_entry.due_at),
+                error: retry_entry.error.clone(),
+            }),
+            recent_events: Vec::new(),
+            last_error: state.last_errors.get(&retry_entry.issue_id).cloned(),
+        })
     }
 
     async fn handle_event(&self, event: OrchestratorEvent) {
@@ -200,7 +333,10 @@ impl Orchestrator {
                     error!(error = %error, "workflow_reload outcome=failed");
                 }
             }
-            OrchestratorEvent::RefreshRequested => self.tick().await,
+            OrchestratorEvent::RefreshRequested => {
+                self.clear_refresh_pending().await;
+                self.tick().await;
+            }
         }
     }
 
@@ -296,6 +432,11 @@ impl Orchestrator {
         Ok(())
     }
 
+    async fn clear_refresh_pending(&self) {
+        let mut state = self.inner.state.lock().await;
+        state.refresh_pending = false;
+    }
+
     async fn tick(&self) {
         self.reconcile_running().await;
 
@@ -388,6 +529,7 @@ impl Orchestrator {
         let issue_id = issue.id.clone();
         let issue_identifier = issue.identifier.clone();
         let workspace_path = workspace.path.clone();
+        let workspace_path_for_worker = workspace_path.clone();
         let issue_for_worker = issue.clone();
         let workspace_manager_for_worker = workspace_manager.clone();
         let live_session_for_worker = live_session.clone();
@@ -400,7 +542,7 @@ impl Orchestrator {
                     config.clone(),
                     issue_for_worker.clone(),
                     attempt,
-                    &workspace_path,
+                    &workspace_path_for_worker,
                     live_session_for_worker.clone(),
                     cancellation_for_worker.clone(),
                 )
@@ -444,6 +586,7 @@ impl Orchestrator {
                 retry_attempt: attempt,
                 started_at: time::OffsetDateTime::now_utc(),
                 started_monotonic: Instant::now(),
+                workspace_path,
                 live_session,
                 cancellation,
                 stop_directive,
@@ -478,6 +621,9 @@ impl Orchestrator {
             state.codex_totals.output_tokens += live_session.codex_output_tokens;
             state.codex_totals.total_tokens += live_session.codex_total_tokens;
             state.codex_totals.seconds_running += runtime;
+            if live_session.last_rate_limits.is_some() {
+                state.codex_rate_limits = live_session.last_rate_limits.clone();
+            }
             state.completed.insert(issue_id.clone());
         }
 
@@ -721,6 +867,13 @@ impl Orchestrator {
 
         let mut state = self.inner.state.lock().await;
         state.claimed.insert(issue_id.clone());
+        if let Some(error_message) = error.as_ref() {
+            state
+                .last_errors
+                .insert(issue_id.clone(), error_message.clone());
+        } else {
+            state.last_errors.remove(&issue_id);
+        }
         state.retry_attempts.insert(
             issue_id.clone(),
             RetryEntry {
@@ -735,9 +888,75 @@ impl Orchestrator {
 }
 
 #[cfg(test)]
+impl Orchestrator {
+    pub(crate) async fn seed_running_for_test(
+        &self,
+        issue: Issue,
+        retry_attempt: Option<u32>,
+        workspace_path: std::path::PathBuf,
+        session: LiveSession,
+    ) {
+        let issue_id = issue.id.clone();
+        let entry = RunningEntry {
+            issue,
+            retry_attempt,
+            started_at: time::OffsetDateTime::now_utc(),
+            started_monotonic: Instant::now(),
+            workspace_path,
+            live_session: Arc::new(Mutex::new(session)),
+            cancellation: CancellationToken::new(),
+            stop_directive: Arc::new(Mutex::new(None)),
+            worker_handle: tokio::spawn(async {}),
+        };
+
+        let mut state = self.inner.state.lock().await;
+        state.claimed.insert(issue_id.clone());
+        state.running.insert(issue_id, entry);
+    }
+
+    pub(crate) async fn seed_retry_for_test(
+        &self,
+        issue_id: &str,
+        issue_identifier: &str,
+        attempt: u32,
+        due_in: Duration,
+        error: Option<&str>,
+    ) {
+        let mut state = self.inner.state.lock().await;
+        state.claimed.insert(issue_id.to_string());
+        if let Some(message) = error {
+            state
+                .last_errors
+                .insert(issue_id.to_string(), message.to_string());
+        }
+        state.retry_attempts.insert(
+            issue_id.to_string(),
+            RetryEntry {
+                issue_id: issue_id.to_string(),
+                identifier: issue_identifier.to_string(),
+                attempt,
+                due_at: Instant::now() + due_in,
+                error: error.map(str::to_string),
+            },
+        );
+    }
+}
+
+fn instant_to_datetime(instant: Instant) -> time::OffsetDateTime {
+    let now_instant = Instant::now();
+    let now = time::OffsetDateTime::now_utc();
+    if instant >= now_instant {
+        now + time::Duration::milliseconds(instant.duration_since(now_instant).as_millis() as i64)
+    } else {
+        now - time::Duration::milliseconds(now_instant.duration_since(instant).as_millis() as i64)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
+        fs,
         path::PathBuf,
         sync::Arc,
     };
@@ -745,6 +964,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+    use crate::domain::RecentEvent;
     use crate::tracker::TrackerClient;
 
     struct MissingIssueTracker;
@@ -819,6 +1039,10 @@ mod tests {
             polling: crate::config::PollingConfig {
                 interval: Duration::from_secs(1),
             },
+            server: crate::config::ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: None,
+            },
             workspace: crate::config::WorkspaceConfig {
                 root: tempfile::tempdir().unwrap().keep(),
             },
@@ -875,6 +1099,7 @@ mod tests {
             retry_attempt,
             started_at: time::OffsetDateTime::now_utc(),
             started_monotonic: Instant::now() - Duration::from_secs(1),
+            workspace_path: PathBuf::from("/tmp/ABC-1"),
             live_session: Arc::new(tokio::sync::Mutex::new(LiveSession::default())),
             cancellation: CancellationToken::new(),
             stop_directive: Arc::new(tokio::sync::Mutex::new(None)),
@@ -891,6 +1116,121 @@ mod tests {
         let state = orchestrator.inner.state.lock().await;
         let retry = state.retry_attempts.get("1").unwrap();
         assert!(retry.due_at <= Instant::now() + Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_counts_due_at_and_rate_limits() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let session = LiveSession {
+            last_codex_timestamp: Some(time::OffsetDateTime::now_utc()),
+            last_rate_limits: Some(serde_json::json!({"remaining": 9})),
+            codex_total_tokens: 42,
+            ..LiveSession::default()
+        };
+        orchestrator
+            .seed_running_for_test(
+                sample_issue(),
+                Some(2),
+                PathBuf::from("/tmp/ABC-1"),
+                session,
+            )
+            .await;
+        orchestrator
+            .seed_retry_for_test("issue-2", "ABC-2", 3, Duration::from_secs(30), Some("boom"))
+            .await;
+
+        let snapshot = orchestrator.snapshot().await;
+        assert_eq!(snapshot.counts.running, 1);
+        assert_eq!(snapshot.counts.retrying, 1);
+        assert_eq!(snapshot.running[0].tokens.total_tokens, 42);
+        assert_eq!(
+            snapshot.rate_limits,
+            Some(serde_json::json!({"remaining": 9}))
+        );
+        assert!(snapshot.retrying[0].due_at > snapshot.generated_at);
+    }
+
+    #[tokio::test]
+    async fn snapshot_issue_returns_running_and_retry_views() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let mut session = LiveSession {
+            session_id: Some("thread-1".to_string()),
+            turn_count: 7,
+            ..LiveSession::default()
+        };
+        session.recent_events.push_back(RecentEvent {
+            at: time::OffsetDateTime::now_utc(),
+            event: "turn/completed".to_string(),
+            message: Some("done".to_string()),
+        });
+        orchestrator
+            .seed_running_for_test(
+                sample_issue(),
+                Some(1),
+                PathBuf::from("/tmp/ABC-1"),
+                session,
+            )
+            .await;
+        orchestrator
+            .seed_retry_for_test("issue-2", "ABC-2", 3, Duration::from_secs(10), Some("boom"))
+            .await;
+
+        let running = orchestrator.snapshot_issue("ABC-1").await.unwrap();
+        assert_eq!(running.status, "running");
+        assert_eq!(running.attempts.restart_count, 1);
+        assert_eq!(running.workspace.path, PathBuf::from("/tmp/ABC-1"));
+        assert_eq!(running.running.unwrap().turn_count, 7);
+        assert_eq!(running.recent_events.len(), 1);
+
+        let retry = orchestrator.snapshot_issue("ABC-2").await.unwrap();
+        assert_eq!(retry.status, "retrying");
+        assert_eq!(retry.attempts.current_retry_attempt, Some(3));
+        assert_eq!(retry.last_error.as_deref(), Some("boom"));
+        assert!(retry.retry.unwrap().error.as_deref() == Some("boom"));
+
+        assert!(orchestrator.snapshot_issue("missing").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_refresh_coalesces_pending_requests() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+
+        let first = orchestrator.request_refresh().await;
+        let second = orchestrator.request_refresh().await;
+
+        assert!(first.queued);
+        assert!(!first.coalesced);
+        assert!(second.coalesced);
+        assert!(orchestrator.inner.state.lock().await.refresh_pending);
+    }
+
+    #[tokio::test]
+    async fn reload_workflow_updates_server_config_without_rebinding() {
+        unsafe {
+            std::env::set_var("LINEAR_API_KEY", "token");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let workflow_path = temp.path().join("WORKFLOW.md");
+        fs::write(
+            &workflow_path,
+            "---\ntracker:\n  kind: linear\n  project_slug: demo\nserver:\n  host: 127.0.0.1\n  port: 4000\n---\nHello\n",
+        )
+        .unwrap();
+        let definition = load_workflow(&workflow_path).unwrap();
+        let config = ServiceConfig::from_workflow(workflow_path.clone(), definition).unwrap();
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+
+        fs::write(
+            &workflow_path,
+            "---\ntracker:\n  kind: linear\n  project_slug: demo\nserver:\n  host: 0.0.0.0\n  port: 4100\n---\nHello\n",
+        )
+        .unwrap();
+
+        orchestrator.reload_workflow().await.unwrap();
+
+        let config = orchestrator.config().await;
+        assert_eq!(config.server.host, "0.0.0.0");
+        assert_eq!(config.server.port, Some(4100));
     }
 
     #[tokio::test]
@@ -1079,13 +1419,16 @@ mod tests {
 
         {
             let mut state = orchestrator.inner.state.lock().await;
-            state
-                .running
-                .insert(todo_issue.id.clone(), running_entry(todo_issue.clone(), None));
+            state.running.insert(
+                todo_issue.id.clone(),
+                running_entry(todo_issue.clone(), None),
+            );
         }
 
         assert_eq!(
-            orchestrator.try_reserve_issue(&in_progress_issue, None).await,
+            orchestrator
+                .try_reserve_issue(&in_progress_issue, None)
+                .await,
             ReservationDecision::Rejected
         );
     }
@@ -1113,9 +1456,10 @@ mod tests {
 
         {
             let mut state = orchestrator.inner.state.lock().await;
-            state
-                .running
-                .insert(todo_issue.id.clone(), running_entry(todo_issue.clone(), None));
+            state.running.insert(
+                todo_issue.id.clone(),
+                running_entry(todo_issue.clone(), None),
+            );
         }
 
         assert_eq!(
@@ -1123,7 +1467,9 @@ mod tests {
             ReservationDecision::Rejected
         );
         assert_eq!(
-            orchestrator.try_reserve_issue(&in_progress_issue, None).await,
+            orchestrator
+                .try_reserve_issue(&in_progress_issue, None)
+                .await,
             ReservationDecision::Reserved
         );
     }
@@ -1276,6 +1622,7 @@ mod tests {
                     retry_attempt: None,
                     started_at: time::OffsetDateTime::now_utc(),
                     started_monotonic: Instant::now(),
+                    workspace_path: PathBuf::from("/tmp/ABC-1"),
                     live_session: Arc::new(tokio::sync::Mutex::new(LiveSession::default())),
                     cancellation: cancellation.clone(),
                     stop_directive: Arc::new(tokio::sync::Mutex::new(None)),

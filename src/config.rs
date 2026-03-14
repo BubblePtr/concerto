@@ -27,6 +27,7 @@ pub struct ServiceConfig {
     pub workflow_path: PathBuf,
     pub tracker: TrackerConfig,
     pub polling: PollingConfig,
+    pub server: ServerConfig,
     pub workspace: WorkspaceConfig,
     pub hooks: HooksConfig,
     pub agent: AgentConfig,
@@ -92,6 +93,16 @@ impl ServiceConfig {
                 raw.polling.and_then(|polling| polling.interval_ms),
                 DEFAULT_POLL_INTERVAL_MS,
             )),
+        };
+
+        let server = ServerConfig {
+            host: raw
+                .server
+                .as_ref()
+                .and_then(|server| server.host.clone())
+                .filter(|host| !host.trim().is_empty())
+                .unwrap_or_else(|| "127.0.0.1".to_string()),
+            port: raw.server.and_then(|server| server.port),
         };
 
         let workspace_root = raw
@@ -186,6 +197,7 @@ impl ServiceConfig {
             workflow_path,
             tracker,
             polling,
+            server,
             workspace: WorkspaceConfig {
                 root: workspace_root,
             },
@@ -269,6 +281,12 @@ pub struct PollingConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
     pub root: PathBuf,
 }
@@ -308,6 +326,8 @@ struct RawWorkflowConfig {
     #[serde(default)]
     polling: Option<RawPollingConfig>,
     #[serde(default)]
+    server: Option<RawServerConfig>,
+    #[serde(default)]
     workspace: Option<RawWorkspaceConfig>,
     #[serde(default)]
     hooks: Option<RawHooksConfig>,
@@ -330,6 +350,12 @@ struct RawTrackerConfig {
 #[derive(Debug, Deserialize)]
 struct RawPollingConfig {
     interval_ms: Option<NumericValue>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawServerConfig {
+    host: Option<String>,
+    port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,10 +471,24 @@ mod tests {
 
         assert_eq!(config.polling.interval, Duration::from_millis(30_000));
         assert_eq!(config.agent.max_turns, 20);
+        assert_eq!(config.server.host, "127.0.0.1");
+        assert_eq!(config.server.port, None);
         assert_eq!(
             config.workspace.root,
             env::temp_dir().join("concerto_workspaces")
         );
+    }
+
+    #[test]
+    fn parses_server_config() {
+        let config = ServiceConfig::from_workflow(
+            PathBuf::from("WORKFLOW.md"),
+            workflow_with_yaml("server:\n  host: 0.0.0.0\n  port: 4000\n"),
+        )
+        .unwrap();
+
+        assert_eq!(config.server.host, "0.0.0.0");
+        assert_eq!(config.server.port, Some(4000));
     }
 
     #[test]
