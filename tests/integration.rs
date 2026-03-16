@@ -3,23 +3,28 @@ mod common;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicUsize},
+    sync::{Arc, Mutex as StdMutex, OnceLock, atomic::AtomicUsize},
     time::Duration,
 };
 
 use axum::{Json, Router, extract::State, routing::post};
 use common::{SequencedTracker, sample_issue};
 use concerto::{
-    agent::AgentRunner,
+    agent::{AgentRunner, AttemptTarget},
     config::{
         AgentConfig, CodexConfig, HooksConfig, PollingConfig, ServiceConfig, TrackerConfig,
-        WorkspaceConfig,
+        WorkerConfig, WorkspaceConfig,
     },
     tracker::{LinearTrackerClient, TrackerClient},
     workflow::{load_workflow, render_prompt},
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex};
+
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| StdMutex::new(())).lock().unwrap()
+}
 
 #[derive(Clone)]
 struct GraphqlTracker {
@@ -85,9 +90,12 @@ async fn agent_runner_handles_approval_and_continuation() {
             config,
             issue,
             None,
-            &workspace,
-            session.clone(),
-            cancellation,
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: session.clone(),
+                cancellation,
+            },
         )
         .await
         .unwrap();
@@ -139,9 +147,12 @@ async fn agent_runner_executes_supported_dynamic_tool_calls() {
             config,
             sample_issue("Todo"),
             None,
-            &workspace,
-            Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
-            tokio_util::sync::CancellationToken::new(),
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
         )
         .await
         .unwrap();
@@ -179,9 +190,12 @@ async fn agent_runner_rejects_unknown_dynamic_tool_without_stalling() {
             config,
             sample_issue("Todo"),
             None,
-            &workspace,
-            Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
-            tokio_util::sync::CancellationToken::new(),
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
         )
         .await
         .unwrap();
@@ -220,9 +234,12 @@ async fn agent_runner_auto_approves_command_and_file_change_requests() {
                 config,
                 sample_issue("Todo"),
                 None,
-                &workspace,
-                Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
-                tokio_util::sync::CancellationToken::new(),
+                AttemptTarget {
+                    workspace_path: &workspace,
+                    worker_host: None,
+                    live_session: Arc::new(Mutex::new(concerto::domain::LiveSession::default())),
+                    cancellation: tokio_util::sync::CancellationToken::new(),
+                },
             )
             .await
             .unwrap();
@@ -258,7 +275,17 @@ async fn agent_runner_fails_fast_on_user_input_request() {
     let cancellation = tokio_util::sync::CancellationToken::new();
 
     let error = runner
-        .run_attempt(config, issue, None, &workspace, session, cancellation)
+        .run_attempt(
+            config,
+            issue,
+            None,
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: session,
+                cancellation,
+            },
+        )
         .await
         .unwrap_err();
 
@@ -303,7 +330,17 @@ async fn agent_runner_enforces_total_turn_timeout() {
     let cancellation = tokio_util::sync::CancellationToken::new();
 
     let error = runner
-        .run_attempt(config, issue, None, &workspace, session, cancellation)
+        .run_attempt(
+            config,
+            issue,
+            None,
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: session,
+                cancellation,
+            },
+        )
         .await
         .unwrap_err();
 
@@ -340,9 +377,12 @@ async fn agent_runner_returns_port_exit_when_codex_exits_early() {
             config,
             sample_issue("Todo"),
             None,
-            &workspace,
-            session,
-            tokio_util::sync::CancellationToken::new(),
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: session,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
         )
         .await
         .unwrap_err();
@@ -376,9 +416,12 @@ async fn agent_runner_returns_response_error_for_missing_fields() {
             config,
             sample_issue("Todo"),
             None,
-            &workspace,
-            session,
-            tokio_util::sync::CancellationToken::new(),
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: session,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
         )
         .await
         .unwrap_err();
@@ -421,9 +464,12 @@ async fn agent_runner_returns_turn_cancelled_when_cancellation_is_triggered() {
                 config,
                 sample_issue("Todo"),
                 None,
-                &workspace,
-                session,
-                child_cancellation,
+                AttemptTarget {
+                    workspace_path: &workspace,
+                    worker_host: None,
+                    live_session: session,
+                    cancellation: child_cancellation,
+                },
             )
             .await
     });
@@ -467,14 +513,90 @@ async fn agent_runner_with_max_turns_one_skips_continuation_state_refresh() {
             Arc::new(config),
             sample_issue("Todo"),
             None,
-            &workspace,
-            session,
-            tokio_util::sync::CancellationToken::new(),
+            AttemptTarget {
+                workspace_path: &workspace,
+                worker_host: None,
+                live_session: session,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
         )
         .await
         .unwrap();
 
     assert_eq!(tracker.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn agent_runner_supports_remote_workers_over_ssh() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let trace_file = temp.path().join("ssh.trace");
+    let fake_ssh = temp.path().join("ssh");
+    let previous_path = std::env::var("PATH").ok();
+
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nprintf 'ARGV:%s\\n' \"$*\" >> {}\ncount=0\nwhile IFS= read -r line; do\n  count=$((count + 1))\n  printf 'JSON:%s\\n' \"$line\" >> {}\n  case \"$count\" in\n    1) printf '%s\\n' '{{\"id\":1,\"result\":{{}}}}' ;;\n    2) printf '%s\\n' '{{\"id\":2,\"result\":{{\"thread\":{{\"id\":\"thread-remote\"}}}}}}' ;;\n    3) printf '%s\\n' '{{\"id\":1001,\"result\":{{\"turn\":{{\"id\":\"turn-remote\"}}}}}}' ;;\n    4) printf '%s\\n' '{{\"method\":\"turn/completed\",\"params\":{{\"message\":\"done\"}}}}'; exit 0 ;;\n  esac\ndone\n",
+            trace_file.display(),
+            trace_file.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ssh, perms).unwrap();
+    }
+    unsafe {
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                temp.path().display(),
+                previous_path.clone().unwrap_or_default()
+            ),
+        );
+    }
+
+    let issue = sample_issue("Todo");
+    let tracker = Arc::new(SequencedTracker {
+        issue: issue.clone(),
+        states: vec!["Done".to_string()],
+        calls: AtomicUsize::new(0),
+    });
+    let mut config = service_config("fake-remote-codex app-server".to_string(), temp.path());
+    config.workspace.root = PathBuf::from("/remote/workspaces");
+    let session = Arc::new(Mutex::new(concerto::domain::LiveSession::default()));
+
+    AgentRunner::new(tracker)
+        .run_attempt(
+            Arc::new(config),
+            issue,
+            None,
+            AttemptTarget {
+                workspace_path: Path::new("/remote/workspaces/ABC-1"),
+                worker_host: Some("worker-01:2200"),
+                live_session: session,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let trace = std::fs::read_to_string(trace_file).unwrap();
+    assert!(trace.contains("-T -p 2200 worker-01 bash -lc"));
+    assert!(trace.contains("/remote/workspaces/ABC-1"));
+    assert!(trace.contains("fake-remote-codex app-server"));
+    assert!(trace.contains("\"sandbox\":\"danger-full-access\""));
+
+    match previous_path {
+        Some(path) => unsafe { std::env::set_var("PATH", path) },
+        None => unsafe { std::env::remove_var("PATH") },
+    }
 }
 
 #[derive(Clone)]
@@ -502,6 +624,7 @@ async fn linear_tracker_fetch_candidate_issues_paginates() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string(), "In Progress".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -516,6 +639,71 @@ async fn linear_tracker_fetch_candidate_issues_paginates() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["variables"]["after"], Value::Null);
     assert_eq!(requests[1]["variables"]["after"], json!("cursor-1"));
+}
+
+#[tokio::test]
+async fn linear_tracker_filters_candidates_by_assignee_and_resolves_me() {
+    let app = Router::new().route("/", post(linear_assignee_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        assignee: Some("me".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let issues = client.fetch_candidate_issues().await.unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].identifier, "ABC-1");
+    assert_eq!(issues[0].assignee_id.as_deref(), Some("user-1"));
+    assert!(issues[0].assigned_to_worker);
+}
+
+#[tokio::test]
+async fn linear_tracker_marks_issue_state_refresh_when_issue_is_not_routed_to_worker() {
+    let app = Router::new().route("/", post(linear_assignee_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        assignee: Some("user-1".to_string()),
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let issues = client
+        .fetch_issue_states_by_ids(&["issue-1".to_string(), "issue-2".to_string()])
+        .await
+        .unwrap();
+
+    assert_eq!(issues.len(), 2);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.identifier == "ABC-1" && issue.assigned_to_worker)
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.identifier == "ABC-2" && !issue.assigned_to_worker)
+    );
 }
 
 #[tokio::test]
@@ -538,6 +726,7 @@ async fn linear_tracker_fetch_issue_states_by_ids_batches_large_requests() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string(), "In Progress".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -581,6 +770,7 @@ async fn linear_tracker_returns_graphql_errors() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -614,6 +804,7 @@ async fn linear_tracker_graphql_preserves_top_level_errors_for_tool_calls() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -647,6 +838,7 @@ async fn linear_tracker_create_comment_and_update_issue_state_succeed() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -705,6 +897,7 @@ async fn linear_tracker_update_issue_state_returns_state_not_found() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -738,6 +931,7 @@ async fn linear_tracker_returns_mutation_failures() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -779,6 +973,7 @@ async fn linear_tracker_returns_http_status_errors() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -812,6 +1007,7 @@ async fn linear_tracker_empty_issue_state_lookup_short_circuits_without_requests
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -842,6 +1038,7 @@ async fn linear_tracker_requires_end_cursor_for_pagination() {
         endpoint: format!("http://{addr}/"),
         api_key: Some("token".to_string()),
         project_slug: Some("demo".to_string()),
+        assignee: None,
         active_states: vec!["Todo".to_string()],
         terminal_states: vec!["Done".to_string()],
     })
@@ -918,6 +1115,51 @@ async fn linear_handler(
     };
 
     Json(body)
+}
+
+async fn linear_assignee_handler(Json(payload): Json<Value>) -> Json<Value> {
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if query.contains("query Viewer") {
+        return Json(json!({
+            "data": {
+                "viewer": { "id": "user-1" }
+            }
+        }));
+    }
+
+    if payload
+        .get("variables")
+        .and_then(|value| value.get("ids"))
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        return Json(json!({
+            "data": {
+                "issues": {
+                    "nodes": [
+                        linear_issue_with_assignee("issue-1", "ABC-1", "Todo", Some("user-1")),
+                        linear_issue_with_assignee("issue-2", "ABC-2", "Todo", Some("user-2"))
+                    ]
+                }
+            }
+        }));
+    }
+
+    Json(json!({
+        "data": {
+            "issues": {
+                "nodes": [
+                    linear_issue_with_assignee("issue-1", "ABC-1", "Todo", Some("user-1")),
+                    linear_issue_with_assignee("issue-2", "ABC-2", "Todo", Some("user-2"))
+                ],
+                "pageInfo": { "hasNextPage": false, "endCursor": null }
+            }
+        }
+    }))
 }
 
 async fn linear_errors_handler(
@@ -1045,6 +1287,15 @@ async fn linear_mutation_failure_handler(
 }
 
 fn linear_issue(id: &str, identifier: &str, state: &str) -> Value {
+    linear_issue_with_assignee(id, identifier, state, None)
+}
+
+fn linear_issue_with_assignee(
+    id: &str,
+    identifier: &str,
+    state: &str,
+    assignee: Option<&str>,
+) -> Value {
     json!({
         "id": id,
         "identifier": identifier,
@@ -1053,6 +1304,7 @@ fn linear_issue(id: &str, identifier: &str, state: &str) -> Value {
         "priority": 1,
         "url": "https://linear.app/demo",
         "branchName": null,
+        "assignee": assignee.map(|assignee| json!({ "id": assignee })).unwrap_or(Value::Null),
         "createdAt": "2026-03-10T00:00:00Z",
         "updatedAt": "2026-03-10T00:00:00Z",
         "state": { "name": state },
@@ -1069,6 +1321,7 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
             endpoint: "http://localhost".to_string(),
             api_key: Some("token".to_string()),
             project_slug: Some("demo".to_string()),
+            assignee: None,
             active_states: vec![
                 "Todo".to_string(),
                 "In Progress".to_string(),
@@ -1087,6 +1340,7 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
         workspace: WorkspaceConfig {
             root: temp_root.join("workspaces"),
         },
+        worker: WorkerConfig::default(),
         hooks: HooksConfig {
             after_create: None,
             before_run: None,
@@ -1102,9 +1356,9 @@ fn service_config(command: String, temp_root: &Path) -> ServiceConfig {
         },
         codex: CodexConfig {
             command,
-            approval_policy: Some("never".to_string()),
-            thread_sandbox: Some("danger-full-access".to_string()),
-            turn_sandbox_policy: Some("danger-full-access".to_string()),
+            approval_policy: json!("never"),
+            thread_sandbox: "danger-full-access".to_string(),
+            turn_sandbox_policy: Some(json!({ "type": "danger-full-access" })),
             turn_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_secs(5),
             stall_timeout: 1_000,

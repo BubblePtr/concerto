@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use reqwest::Client;
@@ -10,6 +13,11 @@ use crate::{
     domain::{BlockerRef, Issue},
     error::{AppError, AppResult},
 };
+
+#[derive(Debug, Clone)]
+struct AssigneeFilter {
+    match_values: BTreeSet<String>,
+}
 
 #[async_trait]
 pub trait TrackerClient: Send + Sync {
@@ -99,6 +107,52 @@ impl LinearTrackerClient {
         }
         Ok(payload)
     }
+
+    async fn assignee_filter(&self) -> AppResult<Option<AssigneeFilter>> {
+        let Some(assignee) = self.config.assignee.as_deref() else {
+            return Ok(None);
+        };
+
+        let normalized = normalize_assignee_match_value(assignee);
+        if normalized == Some("me".to_string()) {
+            let payload = self
+                .post_query(
+                    r#"
+query Viewer {
+  viewer {
+    id
+  }
+}
+"#,
+                    json!({}),
+                )
+                .await?;
+            let viewer_id = payload
+                .get("data")
+                .and_then(|value| value.get("viewer"))
+                .and_then(|value| value.get("id"))
+                .and_then(Value::as_str)
+                .and_then(normalize_assignee_match_value)
+                .ok_or_else(|| {
+                    AppError::LinearUnknownPayload("viewer response missing id".to_string())
+                })?;
+            return Ok(Some(AssigneeFilter {
+                match_values: BTreeSet::from([viewer_id]),
+            }));
+        }
+
+        Ok(normalized.map(|value| AssigneeFilter {
+            match_values: BTreeSet::from([value]),
+        }))
+    }
+
+    fn normalize_issue(
+        &self,
+        value: &Value,
+        assignee_filter: Option<&AssigneeFilter>,
+    ) -> AppResult<Issue> {
+        normalize_issue(value, assignee_filter)
+    }
 }
 
 #[async_trait]
@@ -122,6 +176,7 @@ query CandidateIssues($projectSlug: String!, $stateNames: [String!], $after: Str
       priority
       url
       branchName
+      assignee { id }
       createdAt
       updatedAt
       state { name }
@@ -145,6 +200,7 @@ query CandidateIssues($projectSlug: String!, $stateNames: [String!], $after: Str
 }
 "#;
 
+        let assignee_filter = self.assignee_filter().await?;
         let mut after: Option<String> = None;
         let mut issues = Vec::new();
         loop {
@@ -170,7 +226,10 @@ query CandidateIssues($projectSlug: String!, $stateNames: [String!], $after: Str
                 .ok_or_else(|| AppError::LinearUnknownPayload(data.to_string()))?;
 
             for node in nodes {
-                issues.push(normalize_issue(node)?);
+                let issue = self.normalize_issue(node, assignee_filter.as_ref())?;
+                if issue.assigned_to_worker {
+                    issues.push(issue);
+                }
             }
 
             let page_info = data
@@ -212,6 +271,7 @@ query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
       priority
       url
       branchName
+      assignee { id }
       createdAt
       updatedAt
       state { name }
@@ -248,7 +308,10 @@ query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
             .and_then(Value::as_array)
             .ok_or_else(|| AppError::LinearUnknownPayload(payload.to_string()))?;
 
-        nodes.iter().map(normalize_issue).collect()
+        nodes
+            .iter()
+            .map(|node| self.normalize_issue(node, None))
+            .collect()
     }
 
     async fn fetch_issue_states_by_ids(&self, issue_ids: &[String]) -> AppResult<Vec<Issue>> {
@@ -256,6 +319,7 @@ query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
             return Ok(Vec::new());
         }
 
+        let assignee_filter = self.assignee_filter().await?;
         let query = r#"
 query IssueStatesByIds($ids: [ID!]!) {
   issues(filter: { id: { in: $ids } }, first: 250) {
@@ -267,6 +331,7 @@ query IssueStatesByIds($ids: [ID!]!) {
       priority
       url
       branchName
+      assignee { id }
       createdAt
       updatedAt
       state { name }
@@ -299,7 +364,7 @@ query IssueStatesByIds($ids: [ID!]!) {
             issues.extend(
                 nodes
                     .iter()
-                    .map(normalize_issue)
+                    .map(|node| self.normalize_issue(node, assignee_filter.as_ref()))
                     .collect::<AppResult<Vec<_>>>()?,
             );
         }
@@ -397,7 +462,7 @@ mutation UpdateIssueState($issueId: String!, $stateId: String!) {
     }
 }
 
-pub fn normalize_issue(value: &Value) -> AppResult<Issue> {
+fn normalize_issue(value: &Value, assignee_filter: Option<&AssigneeFilter>) -> AppResult<Issue> {
     let id = required_str(value, "id")?.to_string();
     let identifier = required_str(value, "identifier")?.to_string();
     let title = required_str(value, "title")?.to_string();
@@ -407,6 +472,20 @@ pub fn normalize_issue(value: &Value) -> AppResult<Issue> {
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::LinearUnknownPayload(value.to_string()))?
         .to_string();
+
+    let assignee_id = value
+        .get("assignee")
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let assigned_to_worker = match assignee_filter {
+        Some(filter) => assignee_id
+            .as_deref()
+            .and_then(normalize_assignee_match_value)
+            .map(|assignee_id| filter.match_values.contains(&assignee_id))
+            .unwrap_or(false),
+        None => true,
+    };
 
     let labels = value
         .get("labels")
@@ -461,6 +540,8 @@ pub fn normalize_issue(value: &Value) -> AppResult<Issue> {
             .map(str::to_string),
         priority: value.get("priority").and_then(Value::as_i64),
         state,
+        assignee_id,
+        assigned_to_worker,
         branch_name: value
             .get("branchName")
             .and_then(Value::as_str)
@@ -484,6 +565,11 @@ fn parse_timestamp(value: Option<&Value>) -> Option<OffsetDateTime> {
     value.and_then(Value::as_str).and_then(|value| {
         OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
     })
+}
+
+fn normalize_assignee_match_value(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 pub fn sort_issues_for_dispatch(issues: &mut [Issue]) {
@@ -512,55 +598,71 @@ mod tests {
 
     #[test]
     fn normalizes_issue() {
-        let issue = normalize_issue(&json!({
-            "id": "1",
-            "identifier": "ABC-1",
-            "title": "Fix test",
-            "description": "body",
-            "priority": 2,
-            "url": "https://linear.app",
-            "branchName": "abc-1",
-            "createdAt": "2026-03-10T00:00:00Z",
-            "updatedAt": "2026-03-11T00:00:00Z",
-            "state": { "name": "Todo" },
-            "labels": { "nodes": [{ "name": "Bug" }] },
-            "inverseRelations": {
-                "nodes": [{
-                    "type": "blocks",
-                    "issue": { "id": "2", "identifier": "ABC-2", "state": { "name": "Todo" } }
-                }]
-            }
-        }))
+        let issue = normalize_issue(
+            &json!({
+                "id": "1",
+                "identifier": "ABC-1",
+                "title": "Fix test",
+                "description": "body",
+                "priority": 2,
+                "url": "https://linear.app",
+                "branchName": "abc-1",
+                "assignee": { "id": "user-1" },
+                "createdAt": "2026-03-10T00:00:00Z",
+                "updatedAt": "2026-03-11T00:00:00Z",
+                "state": { "name": "Todo" },
+                "labels": { "nodes": [{ "name": "Bug" }] },
+                "inverseRelations": {
+                    "nodes": [{
+                        "type": "blocks",
+                        "issue": { "id": "2", "identifier": "ABC-2", "state": { "name": "Todo" } }
+                    }]
+                }
+            }),
+            Some(&AssigneeFilter {
+                match_values: BTreeSet::from(["user-1".to_string()]),
+            }),
+        )
         .unwrap();
 
         assert_eq!(issue.labels, vec!["bug"]);
         assert_eq!(issue.blocked_by.len(), 1);
+        assert_eq!(issue.assignee_id.as_deref(), Some("user-1"));
+        assert!(issue.assigned_to_worker);
     }
 
     #[test]
     fn sorts_by_priority_then_created() {
         let mut issues = vec![
-            normalize_issue(&json!({
-                "id": "2",
-                "identifier": "ABC-2",
-                "title": "b",
-                "priority": 3,
-                "state": { "name": "Todo" },
-                "labels": { "nodes": [] },
-                "inverseRelations": { "nodes": [] },
-                "createdAt": "2026-03-12T00:00:00Z"
-            }))
+            normalize_issue(
+                &json!({
+                    "id": "2",
+                    "identifier": "ABC-2",
+                    "title": "b",
+                    "priority": 3,
+                    "assignee": { "id": "user-1" },
+                    "state": { "name": "Todo" },
+                    "labels": { "nodes": [] },
+                    "inverseRelations": { "nodes": [] },
+                    "createdAt": "2026-03-12T00:00:00Z"
+                }),
+                None,
+            )
             .unwrap(),
-            normalize_issue(&json!({
-                "id": "1",
-                "identifier": "ABC-1",
-                "title": "a",
-                "priority": 1,
-                "state": { "name": "Todo" },
-                "labels": { "nodes": [] },
-                "inverseRelations": { "nodes": [] },
-                "createdAt": "2026-03-11T00:00:00Z"
-            }))
+            normalize_issue(
+                &json!({
+                    "id": "1",
+                    "identifier": "ABC-1",
+                    "title": "a",
+                    "priority": 1,
+                    "assignee": { "id": "user-2" },
+                    "state": { "name": "Todo" },
+                    "labels": { "nodes": [] },
+                    "inverseRelations": { "nodes": [] },
+                    "createdAt": "2026-03-11T00:00:00Z"
+                }),
+                None,
+            )
             .unwrap(),
         ];
         sort_issues_for_dispatch(&mut issues);

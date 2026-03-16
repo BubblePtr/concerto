@@ -56,6 +56,8 @@ pub enum AppError {
     HookFailed(String),
     #[error("codex_not_found")]
     CodexNotFound,
+    #[error("ssh_not_found")]
+    SshNotFound,
     #[error("response_timeout")]
     ResponseTimeout,
     #[error("turn_timeout")]

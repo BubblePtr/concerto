@@ -1,22 +1,23 @@
 # Concerto
 
 Concerto 是 Symphony 的 Rust 版本实现。它是一个长期运行的本地编排服务，负责从 Linear 拉取活跃
-issue，为每个 issue 准备隔离 workspace，并在该 workspace 内驱动 Codex app-server 完成自动化开发流程。
+issue，为每个 issue 准备隔离 workspace，并在本地或 SSH worker 上驱动 Codex app-server 完成自动化开发流程。
 
 当前实现已经补齐 Symphony 参考闭环里的关键底座能力：
 
 - Core orchestration：轮询、并发控制、continuation retry、指数退避重试
 - `WORKFLOW.md` 解析与热重载
 - Linear 读写集成
+- assignee 路由
 - `linear_graphql` 动态工具注入
-- workspace 生命周期与 hook 执行
+- workspace 生命周期与 hook 执行（含 SSH worker）
+- SSH worker 分发与 host-aware retry
 - Codex app-server stdio 协议集成
 - 结构化日志
 
 当前仍不包含：
 
-- HTTP dashboard / JSON API
-- SSH worker 分发
+- Phoenix 风格的富观测 dashboard
 - repo-local skills 本身（例如 `linear` / `land`），这些需要由使用方仓库自行提供
 
 ## 闭环模型
@@ -54,13 +55,15 @@ Concerto 本身仍然是 scheduler/runner，不在 orchestrator 里硬编码业�
 
 ## Trust Model
 
-Concerto v1 默认面向高信任环境：
+Concerto v1 仍然面向受信环境，但默认值已收敛到更保守的 safer defaults：
 
-- Codex 审批请求自动批准
-- command execution / file change approval 自动批准
+- `approval_policy` 默认拒绝 sandbox/rules/mcp elicitations 审批
+- `thread_sandbox` 默认 `workspace-write`
+- `turn_sandbox_policy` 默认按 issue workspace 动态生成 `workspaceWrite`
 - 真正的用户输入请求立即失败，避免会话无限挂起
 - hook 脚本被视为受信配置，直接在 workspace 中执行
 - 安全基线依赖 workspace 根目录约束、每个 issue 的隔离目录和显式路径校验
+- 若配置了 `worker.ssh_hosts`，`workspace.root` 将解释为远端路径，且不会回落到本地执行
 
 这不是沙箱产品。若要运行在更严格环境，应在进程外增加 OS / 容器 / 网络层隔离。
 
@@ -70,6 +73,8 @@ Concerto v1 默认面向高信任环境：
 - 可访问的 Linear GraphQL endpoint
 - 可运行的 `codex app-server`，或在 `WORKFLOW.md` 中覆盖 `codex.command`
 - `LINEAR_API_KEY` 环境变量，或在 `WORKFLOW.md` 中显式配置 `tracker.api_key`
+- 如需按 assignee 路由，可配置 `tracker.assignee` 或 `LINEAR_ASSIGNEE`
+- 如需远端执行，目标 SSH host 需要可达、具备可写 workspace 根目录，以及可运行 `codex app-server`
 - 仓库侧若要完整闭环，需提供等效的 Linear / PR / land 工具链或 skills
 
 ## 最小 `WORKFLOW.md`
@@ -79,6 +84,7 @@ Concerto v1 默认面向高信任环境：
 tracker:
   kind: linear
   project_slug: demo
+  assignee: $LINEAR_ASSIGNEE
   active_states:
     - Todo
     - In Progress
@@ -93,13 +99,17 @@ agent:
   max_turns: 20
 codex:
   command: codex app-server
-  approval_policy: never
-  thread_sandbox: danger-full-access
-  turn_sandbox_policy: danger-full-access
 ---
 你正在处理 Linear issue {{ issue.identifier }}: {{ issue.title }}
 完成实现与验证后，请通过 `linear_graphql` 将 issue 推进到下一个正确状态。
 ```
+
+默认情况下：
+
+- `codex.approval_policy` 会使用 safer reject policy
+- `codex.thread_sandbox` 会使用 `workspace-write`
+- `codex.turn_sandbox_policy` 会按 workspace 自动生成
+- 当配置 `worker.ssh_hosts` 时，issue 只会在这些 SSH host 上调度，不会回落本地
 
 更完整的闭环示例见 [`WORKFLOW.example.md`](/Users/void/code/opensource/concerto/WORKFLOW.example.md)。
 
@@ -117,13 +127,14 @@ cargo run -- run --workflow /abs/path/to/WORKFLOW.md
 
 - `linear_graphql` 动态工具广告与执行
 - Linear 写回能力
+- `tracker.assignee` / `LINEAR_ASSIGNEE` 路由
 - `Human Review / Merging / Rework` 状态闭环
+- SSH worker 与 host-aware retry
 - active / terminal 状态驱动的调度与回收
 
 本仓库当前未对齐：
 
 - Phoenix dashboard
-- SSH worker
 - 仓库侧 skills、PR 媒体上传、land skill 实现本身
 
 ## Git Hook
@@ -146,6 +157,7 @@ git config core.hooksPath .githooks
 - `WORKFLOW.md` 变更会触发热重载；无效配置不会使服务崩溃，而是保留最后一份有效配置
 - worker 正常退出后会在约 1 秒后再次检查 issue 是否仍 active；若仍 active，会重新调度
 - 失败会按指数退避重试，直到 issue 脱离 active 状态
+- 若配置了 `worker.ssh_hosts`，调度会按 host 容量选择目标 host，并优先复用上一次 retry 的 host
 - issue 进入 terminal state 后，对应 workspace 会在 reconciliation 或下次启动时清理
 - 如果 workflow/skills 正确把 issue 推到 `Human Review`，Concerto 会自然停止继续为该 issue 消耗 token
 

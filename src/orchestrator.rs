@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::{
-    agent::AgentRunner,
+    agent::{AgentRunner, AttemptTarget},
     config::ServiceConfig,
     domain::{
         AttemptSnapshot, Issue, IssueRetrySnapshot, IssueRunningSnapshot, IssueSnapshot,
@@ -182,6 +182,7 @@ impl Orchestrator {
                 issue_id: entry.issue.id.clone(),
                 issue_identifier: entry.issue.identifier.clone(),
                 state: entry.issue.state.clone(),
+                worker_host: entry.worker_host.clone(),
                 session_id: session.session_id,
                 turn_count: session.turn_count,
                 last_event: session.last_codex_event,
@@ -202,6 +203,7 @@ impl Orchestrator {
             .map(|entry| RetrySnapshot {
                 issue_id: entry.issue_id.clone(),
                 issue_identifier: entry.identifier.clone(),
+                worker_host: entry.worker_host.clone(),
                 attempt: entry.attempt,
                 due_at: instant_to_datetime(entry.due_at),
                 error: entry.error.clone(),
@@ -248,6 +250,7 @@ impl Orchestrator {
             .map(|entry| {
                 (
                     entry.issue.clone(),
+                    entry.worker_host.clone(),
                     entry.retry_attempt,
                     entry.started_at,
                     entry.workspace_path.clone(),
@@ -255,7 +258,7 @@ impl Orchestrator {
                 )
             });
 
-        if let Some((issue, retry_attempt, started_at, workspace_path, live_session)) =
+        if let Some((issue, worker_host, retry_attempt, started_at, workspace_path, live_session)) =
             running_entry
         {
             let session = live_session.lock().await.clone();
@@ -263,6 +266,7 @@ impl Orchestrator {
                 issue_identifier: issue.identifier.clone(),
                 issue_id: issue.id.clone(),
                 status: "running".to_string(),
+                worker_host: worker_host.clone(),
                 workspace: WorkspaceSnapshot {
                     path: workspace_path,
                 },
@@ -271,6 +275,7 @@ impl Orchestrator {
                     current_retry_attempt: retry_attempt,
                 },
                 running: Some(IssueRunningSnapshot {
+                    worker_host,
                     session_id: session.session_id,
                     turn_count: session.turn_count,
                     state: issue.state,
@@ -301,6 +306,7 @@ impl Orchestrator {
             issue_identifier: retry_entry.identifier.clone(),
             issue_id: retry_entry.issue_id.clone(),
             status: "retrying".to_string(),
+            worker_host: retry_entry.worker_host.clone(),
             workspace: WorkspaceSnapshot {
                 path: workspace_path,
             },
@@ -310,6 +316,7 @@ impl Orchestrator {
             },
             running: None,
             retry: Some(IssueRetrySnapshot {
+                worker_host: retry_entry.worker_host.clone(),
                 attempt: retry_entry.attempt,
                 due_at: instant_to_datetime(retry_entry.due_at),
                 error: retry_entry.error.clone(),
@@ -395,17 +402,32 @@ impl Orchestrator {
     }
 
     async fn start_terminal_cleanup(&self) {
-        let (tracker, workspace, terminal_states) = {
+        let (tracker, workspace, terminal_states, worker_hosts) = {
             let tracker = self.inner.tracker.lock().await.clone();
             let config = self.inner.config.lock().await.clone();
             let workspace = self.inner.workspace_manager.lock().await.clone();
-            (tracker, workspace, config.tracker.terminal_states.clone())
+            (
+                tracker,
+                workspace,
+                config.tracker.terminal_states.clone(),
+                config.worker.ssh_hosts.clone(),
+            )
         };
         match tracker.fetch_issues_by_states(&terminal_states).await {
             Ok(issues) => {
                 for issue in issues {
-                    if let Err(error) = workspace.cleanup_terminal(&issue.identifier).await {
-                        warn!(error = %error, issue_identifier = %issue.identifier, "startup_cleanup outcome=failed");
+                    let cleanup_hosts = if worker_hosts.is_empty() {
+                        vec![None]
+                    } else {
+                        worker_hosts.iter().cloned().map(Some).collect::<Vec<_>>()
+                    };
+                    for worker_host in cleanup_hosts {
+                        if let Err(error) = workspace
+                            .cleanup_terminal(&issue.identifier, worker_host.as_deref())
+                            .await
+                        {
+                            warn!(error = %error, issue_identifier = %issue.identifier, worker_host = ?worker_host, "startup_cleanup outcome=failed");
+                        }
                     }
                 }
             }
@@ -460,7 +482,7 @@ impl Orchestrator {
             if self.try_reserve_issue(&issue, None).await != ReservationDecision::Reserved {
                 continue;
             }
-            if let Err(error) = self.dispatch_issue(issue, None).await {
+            if let Err(error) = self.dispatch_issue(issue, None, None).await {
                 error!(error = %error, "dispatch outcome=failed");
             }
         }
@@ -475,6 +497,7 @@ impl Orchestrator {
                 self.schedule_retry(
                     retry.issue_id,
                     retry.identifier,
+                    retry.worker_host,
                     retry.attempt,
                     Some(error.to_string()),
                 )
@@ -492,13 +515,17 @@ impl Orchestrator {
         if self.try_reserve_issue(&issue, Some(retry.attempt)).await
             == ReservationDecision::Reserved
         {
-            if let Err(error) = self.dispatch_issue(issue, Some(retry.attempt)).await {
+            if let Err(error) = self
+                .dispatch_issue(issue, Some(retry.attempt), retry.worker_host.clone())
+                .await
+            {
                 error!(error = %error, "retry_dispatch outcome=failed");
             }
         } else {
             self.schedule_retry(
                 retry.issue_id,
                 retry.identifier,
+                retry.worker_host,
                 retry.attempt,
                 Some("no available orchestrator slots".to_string()),
             )
@@ -506,18 +533,36 @@ impl Orchestrator {
         }
     }
 
-    async fn dispatch_issue(&self, issue: Issue, attempt: Option<u32>) -> AppResult<()> {
+    async fn dispatch_issue(
+        &self,
+        issue: Issue,
+        attempt: Option<u32>,
+        preferred_worker_host: Option<String>,
+    ) -> AppResult<()> {
         let config = self.inner.config.lock().await.clone();
         let workspace_manager = self.inner.workspace_manager.lock().await.clone();
         let tracker = self.inner.tracker.lock().await.clone();
-        let workspace = match workspace_manager.prepare(&issue).await {
+        let worker_host = self
+            .select_worker_host(&config, preferred_worker_host.as_deref())
+            .await;
+        let Some(worker_host) = worker_host else {
+            self.release_claim(&issue.id).await;
+            return Err(AppError::Config("no available worker capacity".to_string()));
+        };
+        let workspace = match workspace_manager
+            .prepare(&issue, worker_host.as_deref())
+            .await
+        {
             Ok(workspace) => workspace,
             Err(error) => {
                 self.release_claim(&issue.id).await;
                 return Err(error);
             }
         };
-        if let Err(error) = workspace_manager.before_run(&workspace).await {
+        if let Err(error) = workspace_manager
+            .before_run(&workspace, worker_host.as_deref())
+            .await
+        {
             self.release_claim(&issue.id).await;
             return Err(error);
         }
@@ -530,6 +575,7 @@ impl Orchestrator {
         let issue_identifier = issue.identifier.clone();
         let workspace_path = workspace.path.clone();
         let workspace_path_for_worker = workspace_path.clone();
+        let worker_host_for_worker = worker_host.clone();
         let issue_for_worker = issue.clone();
         let workspace_manager_for_worker = workspace_manager.clone();
         let live_session_for_worker = live_session.clone();
@@ -542,13 +588,18 @@ impl Orchestrator {
                     config.clone(),
                     issue_for_worker.clone(),
                     attempt,
-                    &workspace_path_for_worker,
-                    live_session_for_worker.clone(),
-                    cancellation_for_worker.clone(),
+                    AttemptTarget {
+                        workspace_path: &workspace_path_for_worker,
+                        worker_host: worker_host_for_worker.as_deref(),
+                        live_session: live_session_for_worker.clone(),
+                        cancellation: cancellation_for_worker.clone(),
+                    },
                 )
                 .await;
 
-            workspace_manager_for_worker.after_run(&workspace).await;
+            workspace_manager_for_worker
+                .after_run(&workspace, worker_host_for_worker.as_deref())
+                .await;
 
             let outcome = match result {
                 Ok(()) => Ok(WorkerOutcome::Completed),
@@ -583,6 +634,7 @@ impl Orchestrator {
             issue.id.clone(),
             RunningEntry {
                 issue,
+                worker_host,
                 retry_attempt: attempt,
                 started_at: time::OffsetDateTime::now_utc(),
                 started_monotonic: Instant::now(),
@@ -611,6 +663,7 @@ impl Orchestrator {
         let Some(entry) = entry else {
             return;
         };
+        let worker_host = entry.worker_host.clone();
 
         let live_session = entry.live_session.lock().await.clone();
         let runtime = entry.started_monotonic.elapsed().as_secs_f64();
@@ -630,14 +683,20 @@ impl Orchestrator {
         match outcome {
             Ok(WorkerOutcome::Completed) => {
                 info!(issue_id = %issue_id, issue_identifier = %issue_identifier, "worker outcome=completed");
-                self.schedule_retry(issue_id, issue_identifier, 1, None)
+                self.schedule_retry(issue_id, issue_identifier, worker_host, 1, None)
                     .await;
             }
             Ok(WorkerOutcome::RetryableFailure(error)) => {
                 warn!(issue_id = %issue_id, issue_identifier = %issue_identifier, error = %error, "worker outcome=retrying");
                 let next_attempt = entry.retry_attempt.unwrap_or(0) + 1;
-                self.schedule_retry(issue_id, issue_identifier, next_attempt, Some(error))
-                    .await;
+                self.schedule_retry(
+                    issue_id,
+                    issue_identifier,
+                    worker_host,
+                    next_attempt,
+                    Some(error),
+                )
+                .await;
             }
             Ok(WorkerOutcome::Cancelled {
                 cleanup_workspace,
@@ -646,7 +705,10 @@ impl Orchestrator {
                 info!(issue_id = %issue_id, issue_identifier = %issue_identifier, reason = %reason, "worker outcome=cancelled");
                 if cleanup_workspace {
                     let workspace = self.inner.workspace_manager.lock().await.clone();
-                    if let Err(error) = workspace.cleanup_terminal(&issue_identifier).await {
+                    if let Err(error) = workspace
+                        .cleanup_terminal(&issue_identifier, worker_host.as_deref())
+                        .await
+                    {
                         warn!(error = %error, issue_identifier = %issue_identifier, "workspace_cleanup outcome=failed");
                     }
                 }
@@ -659,6 +721,7 @@ impl Orchestrator {
                 self.schedule_retry(
                     issue_id,
                     issue_identifier,
+                    worker_host,
                     next_attempt,
                     Some(error.to_string()),
                 )
@@ -711,8 +774,13 @@ impl Orchestrator {
                 self.stop_issue(&issue_id, issue, true, StopReason::Terminal)
                     .await;
             } else if active.contains(&state_name) {
-                if let Some(entry) = self.inner.state.lock().await.running.get_mut(&issue_id) {
-                    entry.issue = issue;
+                if issue.assigned_to_worker {
+                    if let Some(entry) = self.inner.state.lock().await.running.get_mut(&issue_id) {
+                        entry.issue = issue;
+                    }
+                } else {
+                    self.stop_issue(&issue_id, issue, true, StopReason::Inactive)
+                        .await;
                 }
             } else {
                 self.stop_issue(&issue_id, issue, false, StopReason::Inactive)
@@ -800,6 +868,10 @@ impl Orchestrator {
             return ReservationDecision::Rejected;
         }
 
+        if !issue.assigned_to_worker {
+            return ReservationDecision::Rejected;
+        }
+
         if normalized_state == "todo"
             && issue.blocked_by.iter().any(|blocker| {
                 blocker
@@ -841,6 +913,13 @@ impl Orchestrator {
             return ReservationDecision::Rejected;
         }
 
+        if self
+            .select_worker_host_locked(&config, &state, None)
+            .is_none()
+        {
+            return ReservationDecision::Rejected;
+        }
+
         state.claimed.insert(issue.id.clone());
         ReservationDecision::Reserved
     }
@@ -854,6 +933,7 @@ impl Orchestrator {
         &self,
         issue_id: String,
         identifier: String,
+        worker_host: Option<String>,
         attempt: u32,
         error: Option<String>,
     ) {
@@ -879,11 +959,76 @@ impl Orchestrator {
             RetryEntry {
                 issue_id,
                 identifier,
+                worker_host,
                 attempt,
                 due_at: Instant::now() + delay,
                 error,
             },
         );
+    }
+
+    async fn select_worker_host(
+        &self,
+        config: &ServiceConfig,
+        preferred_worker_host: Option<&str>,
+    ) -> Option<Option<String>> {
+        let state = self.inner.state.lock().await;
+        self.select_worker_host_locked(config, &state, preferred_worker_host)
+    }
+
+    fn select_worker_host_locked(
+        &self,
+        config: &ServiceConfig,
+        state: &RuntimeState,
+        preferred_worker_host: Option<&str>,
+    ) -> Option<Option<String>> {
+        if config.worker.ssh_hosts.is_empty() {
+            return Some(None);
+        }
+
+        let available_hosts = config
+            .worker
+            .ssh_hosts
+            .iter()
+            .filter(|host| self.worker_host_slots_available(config, state, host))
+            .cloned()
+            .collect::<Vec<_>>();
+        if available_hosts.is_empty() {
+            return None;
+        }
+
+        if let Some(preferred_worker_host) = preferred_worker_host
+            && available_hosts
+                .iter()
+                .any(|host| host == preferred_worker_host)
+        {
+            return Some(Some(preferred_worker_host.to_string()));
+        }
+
+        available_hosts
+            .into_iter()
+            .min_by_key(|host| self.running_worker_host_count(state, host))
+            .map(Some)
+    }
+
+    fn running_worker_host_count(&self, state: &RuntimeState, worker_host: &str) -> usize {
+        state
+            .running
+            .values()
+            .filter(|entry| entry.worker_host.as_deref() == Some(worker_host))
+            .count()
+    }
+
+    fn worker_host_slots_available(
+        &self,
+        config: &ServiceConfig,
+        state: &RuntimeState,
+        worker_host: &str,
+    ) -> bool {
+        match config.worker.max_concurrent_agents_per_host {
+            Some(limit) => self.running_worker_host_count(state, worker_host) < limit,
+            None => true,
+        }
     }
 }
 
@@ -899,6 +1044,7 @@ impl Orchestrator {
         let issue_id = issue.id.clone();
         let entry = RunningEntry {
             issue,
+            worker_host: None,
             retry_attempt,
             started_at: time::OffsetDateTime::now_utc(),
             started_monotonic: Instant::now(),
@@ -934,6 +1080,7 @@ impl Orchestrator {
             RetryEntry {
                 issue_id: issue_id.to_string(),
                 identifier: issue_identifier.to_string(),
+                worker_host: None,
                 attempt,
                 due_at: Instant::now() + due_in,
                 error: error.map(str::to_string),
@@ -1028,6 +1175,7 @@ mod tests {
                 endpoint: "http://localhost".to_string(),
                 api_key: Some("token".to_string()),
                 project_slug: Some("demo".to_string()),
+                assignee: None,
                 active_states: vec![
                     "Todo".to_string(),
                     "In Progress".to_string(),
@@ -1046,6 +1194,7 @@ mod tests {
             workspace: crate::config::WorkspaceConfig {
                 root: tempfile::tempdir().unwrap().keep(),
             },
+            worker: crate::config::WorkerConfig::default(),
             hooks: crate::config::HooksConfig {
                 after_create: None,
                 before_run: None,
@@ -1061,8 +1210,8 @@ mod tests {
             },
             codex: crate::config::CodexConfig {
                 command: "true".to_string(),
-                approval_policy: None,
-                thread_sandbox: None,
+                approval_policy: serde_json::json!("never"),
+                thread_sandbox: "danger-full-access".to_string(),
                 turn_sandbox_policy: None,
                 turn_timeout: Duration::from_secs(1),
                 read_timeout: Duration::from_secs(1),
@@ -1084,6 +1233,8 @@ mod tests {
             description: None,
             priority: Some(1),
             state: state.to_string(),
+            assignee_id: None,
+            assigned_to_worker: true,
             branch_name: None,
             url: None,
             labels: Vec::new(),
@@ -1096,6 +1247,7 @@ mod tests {
     fn running_entry(issue: Issue, retry_attempt: Option<u32>) -> RunningEntry {
         RunningEntry {
             issue,
+            worker_host: None,
             retry_attempt,
             started_at: time::OffsetDateTime::now_utc(),
             started_monotonic: Instant::now() - Duration::from_secs(1),
@@ -1111,7 +1263,7 @@ mod tests {
     async fn continuation_retry_uses_short_delay() {
         let orchestrator = Orchestrator::new(test_config()).await.unwrap();
         orchestrator
-            .schedule_retry("1".to_string(), "ABC-1".to_string(), 1, None)
+            .schedule_retry("1".to_string(), "ABC-1".to_string(), None, 1, None)
             .await;
         let state = orchestrator.inner.state.lock().await;
         let retry = state.retry_attempts.get("1").unwrap();
@@ -1243,6 +1395,7 @@ mod tests {
             .schedule_retry(
                 "issue-1".to_string(),
                 "ABC-1".to_string(),
+                None,
                 1,
                 Some("boom".to_string()),
             )
@@ -1256,6 +1409,7 @@ mod tests {
             .schedule_retry(
                 "issue-2".to_string(),
                 "ABC-2".to_string(),
+                None,
                 2,
                 Some("boom".to_string()),
             )
@@ -1269,6 +1423,7 @@ mod tests {
             .schedule_retry(
                 "issue-3".to_string(),
                 "ABC-3".to_string(),
+                None,
                 3,
                 Some("boom".to_string()),
             )
@@ -1298,7 +1453,7 @@ mod tests {
         );
         assert!(
             orchestrator
-                .dispatch_issue(issue.clone(), None)
+                .dispatch_issue(issue.clone(), None, None)
                 .await
                 .is_err()
         );
@@ -1475,6 +1630,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn select_worker_host_prefers_least_loaded_and_retry_affinity() {
+        let mut config = test_config();
+        config.worker.ssh_hosts = vec!["worker-1".to_string(), "worker-2".to_string()];
+        config.worker.max_concurrent_agents_per_host = Some(2);
+        let orchestrator = Orchestrator::new(config.clone()).await.unwrap();
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.running.insert(
+                "issue-a".to_string(),
+                RunningEntry {
+                    issue: sample_issue(),
+                    worker_host: Some("worker-1".to_string()),
+                    retry_attempt: None,
+                    started_at: time::OffsetDateTime::now_utc(),
+                    started_monotonic: Instant::now(),
+                    workspace_path: PathBuf::from("/tmp/ABC-1"),
+                    live_session: Arc::new(tokio::sync::Mutex::new(LiveSession::default())),
+                    cancellation: CancellationToken::new(),
+                    stop_directive: Arc::new(tokio::sync::Mutex::new(None)),
+                    worker_handle: tokio::spawn(async {}),
+                },
+            );
+        }
+
+        let state = orchestrator.inner.state.lock().await;
+        assert_eq!(
+            orchestrator.select_worker_host_locked(&config, &state, None),
+            Some(Some("worker-2".to_string()))
+        );
+        assert_eq!(
+            orchestrator.select_worker_host_locked(&config, &state, Some("worker-1")),
+            Some(Some("worker-1".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn try_reserve_rejects_when_all_worker_hosts_are_full() {
+        let mut config = test_config();
+        config.worker.ssh_hosts = vec!["worker-1".to_string()];
+        config.worker.max_concurrent_agents_per_host = Some(1);
+        let orchestrator = Orchestrator::new(config).await.unwrap();
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.running.insert(
+                "issue-a".to_string(),
+                RunningEntry {
+                    issue: sample_issue(),
+                    worker_host: Some("worker-1".to_string()),
+                    retry_attempt: None,
+                    started_at: time::OffsetDateTime::now_utc(),
+                    started_monotonic: Instant::now(),
+                    workspace_path: PathBuf::from("/tmp/ABC-1"),
+                    live_session: Arc::new(tokio::sync::Mutex::new(LiveSession::default())),
+                    cancellation: CancellationToken::new(),
+                    stop_directive: Arc::new(tokio::sync::Mutex::new(None)),
+                    worker_handle: tokio::spawn(async {}),
+                },
+            );
+        }
+
+        assert_eq!(
+            orchestrator
+                .try_reserve_issue(&sample_issue_with_state("Todo"), None)
+                .await,
+            ReservationDecision::Rejected
+        );
+    }
+
+    #[tokio::test]
     async fn finish_worker_completed_schedules_continuation_retry_and_tracks_usage() {
         let orchestrator = Orchestrator::new(test_config()).await.unwrap();
         let issue = sample_issue();
@@ -1553,6 +1779,7 @@ mod tests {
             .try_dispatch_retry(RetryEntry {
                 issue_id: "issue-1".to_string(),
                 identifier: "ABC-1".to_string(),
+                worker_host: None,
                 attempt: 1,
                 due_at: Instant::now(),
                 error: None,
@@ -1619,6 +1846,7 @@ mod tests {
                 issue.id.clone(),
                 RunningEntry {
                     issue: issue.clone(),
+                    worker_host: None,
                     retry_attempt: None,
                     started_at: time::OffsetDateTime::now_utc(),
                     started_monotonic: Instant::now(),
@@ -1697,6 +1925,31 @@ mod tests {
         let directive = stop_directive.lock().await.clone().unwrap();
         assert!(cancellation.is_cancelled());
         assert!(!directive.cleanup_workspace);
+        assert!(matches!(directive.reason, StopReason::Inactive));
+    }
+
+    #[tokio::test]
+    async fn reconcile_reassigned_issue_cancels_with_cleanup() {
+        let orchestrator = Orchestrator::new(test_config()).await.unwrap();
+        let issue = sample_issue();
+        let entry = running_entry(issue.clone(), None);
+        let cancellation = entry.cancellation.clone();
+        let stop_directive = entry.stop_directive.clone();
+        let mut reassigned = sample_issue_with_state("In Progress");
+        reassigned.assigned_to_worker = false;
+        *orchestrator.inner.tracker.lock().await = Arc::new(StateTracker { issue: reassigned });
+
+        {
+            let mut state = orchestrator.inner.state.lock().await;
+            state.claimed.insert(issue.id.clone());
+            state.running.insert(issue.id.clone(), entry);
+        }
+
+        orchestrator.reconcile_running().await;
+
+        let directive = stop_directive.lock().await.clone().unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(directive.cleanup_workspace);
         assert!(matches!(directive.reason, StopReason::Inactive));
     }
 

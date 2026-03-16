@@ -3,6 +3,7 @@ tracker:
   kind: linear
   project_slug: demo
   api_key: $LINEAR_API_KEY
+  assignee: $LINEAR_ASSIGNEE
   active_states:
     - Todo
     - In Progress
@@ -18,6 +19,11 @@ polling:
   interval_ms: 30000
 workspace:
   root: /tmp/concerto_workspaces
+worker:
+  ssh_hosts:
+    - worker-01:2222
+    - worker-02:2222
+  max_concurrent_agents_per_host: 2
 hooks:
   before_run: |
     echo "Preparing workspace in $PWD"
@@ -28,9 +34,12 @@ agent:
   max_turns: 20
 codex:
   command: codex app-server
-  approval_policy: never
-  thread_sandbox: danger-full-access
-  turn_sandbox_policy: danger-full-access
+  approval_policy:
+    reject:
+      sandbox_approval: true
+      rules: true
+      mcp_elicitations: true
+  thread_sandbox: workspace-write
   turn_timeout_ms: 3600000
   stall_timeout_ms: 300000
 ---

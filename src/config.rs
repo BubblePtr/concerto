@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::{
     domain::WorkflowDefinition,
@@ -29,10 +30,18 @@ pub struct ServiceConfig {
     pub polling: PollingConfig,
     pub server: ServerConfig,
     pub workspace: WorkspaceConfig,
+    pub worker: WorkerConfig,
     pub hooks: HooksConfig,
     pub agent: AgentConfig,
     pub codex: CodexConfig,
     pub prompt_template: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexRuntimeSettings {
+    pub approval_policy: JsonValue,
+    pub thread_sandbox: String,
+    pub turn_sandbox_policy: JsonValue,
 }
 
 impl ServiceConfig {
@@ -61,6 +70,12 @@ impl ServiceConfig {
                 .tracker
                 .as_ref()
                 .and_then(|tracker| tracker.project_slug.clone()),
+            assignee: resolve_secret(
+                raw.tracker
+                    .as_ref()
+                    .and_then(|tracker| tracker.assignee.clone()),
+                Some("LINEAR_ASSIGNEE"),
+            ),
             active_states: raw
                 .tracker
                 .as_ref()
@@ -111,6 +126,26 @@ impl ServiceConfig {
             .map(resolve_path_like)
             .transpose()?
             .unwrap_or_else(default_workspace_root);
+
+        let worker = WorkerConfig {
+            ssh_hosts: raw
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.ssh_hosts.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty())
+                .collect(),
+            max_concurrent_agents_per_host: raw
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.max_concurrent_agents_per_host.clone())
+                .and_then(|value| {
+                    let parsed = parse_u64(Some(value), 0);
+                    (parsed > 0).then_some(parsed as usize)
+                }),
+        };
 
         let hooks = HooksConfig {
             after_create: raw
@@ -166,15 +201,20 @@ impl ServiceConfig {
             approval_policy: raw
                 .codex
                 .as_ref()
-                .and_then(|codex| codex.approval_policy.clone()),
+                .and_then(|codex| codex.approval_policy.clone())
+                .unwrap_or_else(default_approval_policy),
             thread_sandbox: raw
                 .codex
                 .as_ref()
-                .and_then(|codex| codex.thread_sandbox.clone()),
+                .and_then(|codex| codex.thread_sandbox.clone())
+                .unwrap_or_else(|| "workspace-write".to_string()),
             turn_sandbox_policy: raw
                 .codex
                 .as_ref()
-                .and_then(|codex| codex.turn_sandbox_policy.clone()),
+                .and_then(|codex| codex.turn_sandbox_policy.clone())
+                .map(normalize_turn_sandbox_policy)
+                .transpose()?
+                .flatten(),
             turn_timeout: Duration::from_millis(parse_u64(
                 raw.codex
                     .as_ref()
@@ -201,6 +241,7 @@ impl ServiceConfig {
             workspace: WorkspaceConfig {
                 root: workspace_root,
             },
+            worker,
             hooks,
             agent,
             codex,
@@ -263,6 +304,23 @@ impl ServiceConfig {
             .map(|state| state.to_ascii_lowercase())
             .collect()
     }
+
+    pub fn codex_runtime_settings(
+        &self,
+        workspace_path: &Path,
+        worker_host: Option<&str>,
+    ) -> AppResult<CodexRuntimeSettings> {
+        let turn_sandbox_policy = match self.codex.turn_sandbox_policy.as_ref() {
+            Some(policy) => policy.clone(),
+            None => default_turn_sandbox_policy(workspace_path, worker_host)?,
+        };
+
+        Ok(CodexRuntimeSettings {
+            approval_policy: self.codex.approval_policy.clone(),
+            thread_sandbox: self.codex.thread_sandbox.clone(),
+            turn_sandbox_policy,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +329,7 @@ pub struct TrackerConfig {
     pub endpoint: String,
     pub api_key: Option<String>,
     pub project_slug: Option<String>,
+    pub assignee: Option<String>,
     pub active_states: Vec<String>,
     pub terminal_states: Vec<String>,
 }
@@ -289,6 +348,12 @@ pub struct ServerConfig {
 #[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
     pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkerConfig {
+    pub ssh_hosts: Vec<String>,
+    pub max_concurrent_agents_per_host: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -311,9 +376,9 @@ pub struct AgentConfig {
 #[derive(Debug, Clone)]
 pub struct CodexConfig {
     pub command: String,
-    pub approval_policy: Option<String>,
-    pub thread_sandbox: Option<String>,
-    pub turn_sandbox_policy: Option<String>,
+    pub approval_policy: JsonValue,
+    pub thread_sandbox: String,
+    pub turn_sandbox_policy: Option<JsonValue>,
     pub turn_timeout: Duration,
     pub read_timeout: Duration,
     pub stall_timeout: i64,
@@ -330,6 +395,8 @@ struct RawWorkflowConfig {
     #[serde(default)]
     workspace: Option<RawWorkspaceConfig>,
     #[serde(default)]
+    worker: Option<RawWorkerConfig>,
+    #[serde(default)]
     hooks: Option<RawHooksConfig>,
     #[serde(default)]
     agent: Option<RawAgentConfig>,
@@ -343,6 +410,7 @@ struct RawTrackerConfig {
     endpoint: Option<String>,
     api_key: Option<String>,
     project_slug: Option<String>,
+    assignee: Option<String>,
     active_states: Option<Vec<String>>,
     terminal_states: Option<Vec<String>>,
 }
@@ -361,6 +429,12 @@ struct RawServerConfig {
 #[derive(Debug, Deserialize)]
 struct RawWorkspaceConfig {
     root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWorkerConfig {
+    ssh_hosts: Option<Vec<String>>,
+    max_concurrent_agents_per_host: Option<NumericValue>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,9 +458,9 @@ struct RawAgentConfig {
 #[derive(Debug, Deserialize)]
 struct RawCodexConfig {
     command: Option<String>,
-    approval_policy: Option<String>,
+    approval_policy: Option<JsonValue>,
     thread_sandbox: Option<String>,
-    turn_sandbox_policy: Option<String>,
+    turn_sandbox_policy: Option<JsonValue>,
     turn_timeout_ms: Option<u64>,
     read_timeout_ms: Option<u64>,
     stall_timeout_ms: Option<i64>,
@@ -452,6 +526,78 @@ fn default_workspace_root() -> PathBuf {
     env::temp_dir().join("concerto_workspaces")
 }
 
+fn default_approval_policy() -> JsonValue {
+    json!({
+        "reject": {
+            "sandbox_approval": true,
+            "rules": true,
+            "mcp_elicitations": true,
+        }
+    })
+}
+
+fn normalize_json_value(value: JsonValue) -> AppResult<JsonValue> {
+    match value {
+        JsonValue::Array(items) => Ok(JsonValue::Array(
+            items
+                .into_iter()
+                .map(normalize_json_value)
+                .collect::<AppResult<Vec<_>>>()?,
+        )),
+        JsonValue::Object(map) => {
+            let mut normalized = JsonMap::new();
+            for (key, value) in map {
+                normalized.insert(key, normalize_json_value(value)?);
+            }
+            Ok(JsonValue::Object(normalized))
+        }
+        other => Ok(other),
+    }
+}
+
+fn normalize_turn_sandbox_policy(value: JsonValue) -> AppResult<Option<JsonValue>> {
+    match normalize_json_value(value)? {
+        JsonValue::Null => Ok(None),
+        JsonValue::String(kind) => {
+            let kind = kind.trim();
+            if kind.is_empty() {
+                return Err(AppError::Config(
+                    "codex.turn_sandbox_policy must be non-empty".to_string(),
+                ));
+            }
+            Ok(Some(json!({ "type": kind })))
+        }
+        JsonValue::Object(map) => Ok(Some(JsonValue::Object(map))),
+        _ => Err(AppError::Config(
+            "codex.turn_sandbox_policy must be a string or object".to_string(),
+        )),
+    }
+}
+
+fn default_turn_sandbox_policy(
+    workspace_path: &Path,
+    worker_host: Option<&str>,
+) -> AppResult<JsonValue> {
+    let workspace = if worker_host.is_some() {
+        workspace_path.to_string_lossy().to_string()
+    } else {
+        workspace_path
+            .canonicalize()
+            .map_err(AppError::Io)?
+            .to_string_lossy()
+            .to_string()
+    };
+
+    Ok(json!({
+        "type": "workspaceWrite",
+        "writableRoots": [workspace],
+        "readOnlyAccess": { "type": "fullAccess" },
+        "networkAccess": false,
+        "excludeTmpdirEnvVar": false,
+        "excludeSlashTmp": false
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +623,9 @@ mod tests {
             config.workspace.root,
             env::temp_dir().join("concerto_workspaces")
         );
+        assert_eq!(config.codex.thread_sandbox, "workspace-write");
+        assert!(config.codex.turn_sandbox_policy.is_none());
+        assert_eq!(config.codex.approval_policy, default_approval_policy());
     }
 
     #[test]
@@ -495,6 +644,7 @@ mod tests {
     fn resolves_env_secret() {
         unsafe {
             env::set_var("LINEAR_API_KEY", "token-123");
+            env::set_var("LINEAR_ASSIGNEE", "me");
         }
         let config = ServiceConfig::from_workflow(
             PathBuf::from("WORKFLOW.md"),
@@ -503,6 +653,48 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.tracker.api_key.as_deref(), Some("token-123"));
+        assert_eq!(config.tracker.assignee.as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn parses_worker_and_policy_objects() {
+        let config = ServiceConfig::from_workflow(
+            PathBuf::from("WORKFLOW.md"),
+            workflow_with_yaml(
+                "tracker:\n  kind: linear\n  project_slug: demo\nworker:\n  ssh_hosts: [\"worker-1:2222\"]\n  max_concurrent_agents_per_host: 2\ncodex:\n  approval_policy:\n    reject:\n      rules: true\n  turn_sandbox_policy:\n    type: workspaceWrite\n",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(config.worker.ssh_hosts, vec!["worker-1:2222"]);
+        assert_eq!(config.worker.max_concurrent_agents_per_host, Some(2));
+        assert_eq!(
+            config.codex.approval_policy,
+            json!({ "reject": { "rules": true } })
+        );
+        assert_eq!(
+            config.codex.turn_sandbox_policy,
+            Some(JsonValue::Object(JsonMap::from_iter([(
+                "type".to_string(),
+                JsonValue::String("workspaceWrite".to_string()),
+            )])))
+        );
+    }
+
+    #[test]
+    fn preserves_string_turn_sandbox_policy() {
+        let config = ServiceConfig::from_workflow(
+            PathBuf::from("WORKFLOW.md"),
+            workflow_with_yaml(
+                "tracker:\n  kind: linear\n  project_slug: demo\ncodex:\n  turn_sandbox_policy: danger-full-access\n",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.codex.turn_sandbox_policy,
+            Some(json!({ "type": "danger-full-access" }))
+        );
     }
 
     #[test]

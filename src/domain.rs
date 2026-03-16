@@ -26,6 +26,8 @@ pub struct Issue {
     pub description: Option<String>,
     pub priority: Option<i64>,
     pub state: String,
+    pub assignee_id: Option<String>,
+    pub assigned_to_worker: bool,
     pub branch_name: Option<String>,
     pub url: Option<String>,
     pub labels: Vec<String>,
@@ -117,6 +119,7 @@ pub struct RecentEvent {
 pub struct RetryEntry {
     pub issue_id: String,
     pub identifier: String,
+    pub worker_host: Option<String>,
     pub attempt: u32,
     pub due_at: Instant,
     pub error: Option<String>,
@@ -143,6 +146,7 @@ pub struct RunningSnapshot {
     pub issue_id: String,
     pub issue_identifier: String,
     pub state: String,
+    pub worker_host: Option<String>,
     pub session_id: Option<String>,
     pub turn_count: u32,
     pub last_event: Option<String>,
@@ -156,6 +160,7 @@ pub struct RunningSnapshot {
 pub struct RetrySnapshot {
     pub issue_id: String,
     pub issue_identifier: String,
+    pub worker_host: Option<String>,
     pub attempt: u32,
     pub due_at: OffsetDateTime,
     pub error: Option<String>,
@@ -174,6 +179,7 @@ pub struct IssueSnapshot {
     pub issue_identifier: String,
     pub issue_id: String,
     pub status: String,
+    pub worker_host: Option<String>,
     pub workspace: WorkspaceSnapshot,
     pub attempts: AttemptSnapshot,
     pub running: Option<IssueRunningSnapshot>,
@@ -195,6 +201,7 @@ pub struct AttemptSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IssueRunningSnapshot {
+    pub worker_host: Option<String>,
     pub session_id: Option<String>,
     pub turn_count: u32,
     pub state: String,
@@ -207,6 +214,7 @@ pub struct IssueRunningSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IssueRetrySnapshot {
+    pub worker_host: Option<String>,
     pub attempt: u32,
     pub due_at: OffsetDateTime,
     pub error: Option<String>,
@@ -222,6 +230,7 @@ pub struct RefreshRequestResult {
 #[derive(Debug)]
 pub struct RunningEntry {
     pub issue: Issue,
+    pub worker_host: Option<String>,
     pub retry_attempt: Option<u32>,
     pub started_at: OffsetDateTime,
     pub started_monotonic: Instant,

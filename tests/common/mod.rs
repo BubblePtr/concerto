@@ -11,6 +11,8 @@ pub fn sample_issue(state: &str) -> Issue {
         description: Some("body".to_string()),
         priority: Some(1),
         state: state.to_string(),
+        assignee_id: None,
+        assigned_to_worker: true,
         branch_name: None,
         url: None,
         labels: Vec::new(),

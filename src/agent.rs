@@ -21,6 +21,7 @@ use crate::{
     domain::{Issue, LiveSession, RecentEvent},
     dynamic_tool::{DynamicToolExecutor, supports_tool},
     error::{AppError, AppResult},
+    ssh,
     tracker::DynTrackerClient,
     workflow::render_prompt,
 };
@@ -30,6 +31,13 @@ const RECENT_EVENT_CAPACITY: usize = 50;
 #[derive(Clone)]
 pub struct AgentRunner {
     tracker: DynTrackerClient,
+}
+
+pub struct AttemptTarget<'a> {
+    pub workspace_path: &'a Path,
+    pub worker_host: Option<&'a str>,
+    pub live_session: Arc<Mutex<LiveSession>>,
+    pub cancellation: CancellationToken,
 }
 
 impl AgentRunner {
@@ -42,10 +50,14 @@ impl AgentRunner {
         config: Arc<ServiceConfig>,
         issue: Issue,
         attempt: Option<u32>,
-        workspace_path: &Path,
-        live_session: Arc<Mutex<LiveSession>>,
-        cancellation: CancellationToken,
+        target: AttemptTarget<'_>,
     ) -> AppResult<()> {
+        let AttemptTarget {
+            workspace_path,
+            worker_host,
+            live_session,
+            cancellation,
+        } = target;
         if !workspace_path.is_absolute() {
             return Err(AppError::InvalidWorkspaceCwd);
         }
@@ -56,8 +68,9 @@ impl AgentRunner {
             render_prompt(&config.prompt_template, &issue, attempt)?
         };
         let dynamic_tool_executor = DynamicToolExecutor::new(self.tracker.clone());
+        let session_policies = config.codex_runtime_settings(workspace_path, worker_host)?;
 
-        let mut child = spawn_codex(&config, workspace_path)?;
+        let mut child = spawn_codex(&config, workspace_path, worker_host)?;
         {
             let mut session = live_session.lock().await;
             session.codex_app_server_pid = child.id();
@@ -103,8 +116,8 @@ impl AgentRunner {
                     "id": 2,
                     "method": "thread/start",
                     "params": {
-                        "approvalPolicy": config.codex.approval_policy,
-                        "sandbox": config.codex.thread_sandbox,
+                        "approvalPolicy": session_policies.approval_policy,
+                        "sandbox": session_policies.thread_sandbox,
                         "cwd": workspace_path,
                         "dynamicTools": DynamicToolExecutor::tool_specs(),
                     }
@@ -153,8 +166,8 @@ impl AgentRunner {
                             "input": [{ "type": "text", "text": next_input }],
                             "cwd": workspace_path,
                             "title": format!("{}: {}", issue.identifier, issue.title),
-                            "approvalPolicy": config.codex.approval_policy,
-                            "sandboxPolicy": config.codex.turn_sandbox_policy.as_ref().map(|kind| json!({ "type": kind })),
+                            "approvalPolicy": session_policies.approval_policy,
+                            "sandboxPolicy": session_policies.turn_sandbox_policy,
                         }
                     }),
                 )
@@ -212,7 +225,10 @@ impl AgentRunner {
                     break;
                 };
                 let state = current.normalized_state();
-                if terminal_states.contains(&state) || !active_states.contains(&state) {
+                if terminal_states.contains(&state)
+                    || !active_states.contains(&state)
+                    || !current.assigned_to_worker
+                {
                     break;
                 }
 
@@ -228,25 +244,38 @@ impl AgentRunner {
     }
 }
 
-fn spawn_codex(config: &ServiceConfig, workspace_path: &Path) -> AppResult<Child> {
-    let mut command = Command::new("bash");
-    command
-        .arg("-lc")
-        .arg(&config.codex.command)
-        .current_dir(workspace_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
+fn spawn_codex(
+    config: &ServiceConfig,
+    workspace_path: &Path,
+    worker_host: Option<&str>,
+) -> AppResult<Child> {
+    match worker_host {
+        Some(worker_host) => ssh::start_port(
+            worker_host,
+            &format!("exec {}", config.codex.command),
+            Some(&workspace_path.to_string_lossy()),
+        ),
+        None => {
+            let mut command = Command::new("bash");
+            command
+                .arg("-lc")
+                .arg(&config.codex.command)
+                .current_dir(workspace_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            command.process_group(0);
 
-    command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            AppError::CodexNotFound
-        } else {
-            AppError::Io(error)
+            command.spawn().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    AppError::CodexNotFound
+                } else {
+                    AppError::Io(error)
+                }
+            })
         }
-    })
+    }
 }
 
 async fn log_stderr(stderr: tokio::process::ChildStderr) {

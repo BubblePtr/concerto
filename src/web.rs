@@ -321,7 +321,7 @@ mod tests {
     use crate::{
         config::{
             AgentConfig, CodexConfig, HooksConfig, PollingConfig, ServerConfig, ServiceConfig,
-            TrackerConfig, WorkspaceConfig,
+            TrackerConfig, WorkerConfig, WorkspaceConfig,
         },
         domain::{Issue, LiveSession, RecentEvent},
     };
@@ -334,6 +334,8 @@ mod tests {
             description: None,
             priority: Some(1),
             state: state.to_string(),
+            assignee_id: None,
+            assigned_to_worker: true,
             branch_name: None,
             url: None,
             labels: Vec::new(),
@@ -351,6 +353,7 @@ mod tests {
                 endpoint: "http://localhost".to_string(),
                 api_key: Some("token".to_string()),
                 project_slug: Some("demo".to_string()),
+                assignee: None,
                 active_states: vec![
                     "Todo".to_string(),
                     "In Progress".to_string(),
@@ -367,6 +370,7 @@ mod tests {
                 port: Some(0),
             },
             workspace: WorkspaceConfig { root },
+            worker: WorkerConfig::default(),
             hooks: HooksConfig {
                 after_create: None,
                 before_run: None,
@@ -382,8 +386,8 @@ mod tests {
             },
             codex: CodexConfig {
                 command: "true".to_string(),
-                approval_policy: None,
-                thread_sandbox: None,
+                approval_policy: serde_json::json!("never"),
+                thread_sandbox: "danger-full-access".to_string(),
                 turn_sandbox_policy: None,
                 turn_timeout: Duration::from_secs(1),
                 read_timeout: Duration::from_secs(1),
