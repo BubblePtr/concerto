@@ -523,17 +523,14 @@ fn resolve_path_like(value: String) -> AppResult<PathBuf> {
 }
 
 fn default_workspace_root() -> PathBuf {
-    env::temp_dir().join("concerto_workspaces")
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".concerto").join("workspaces"))
+        .unwrap_or_else(|| env::temp_dir().join("concerto_workspaces"))
 }
 
 fn default_approval_policy() -> JsonValue {
-    json!({
-        "reject": {
-            "sandbox_approval": true,
-            "rules": true,
-            "mcp_elicitations": true,
-        }
-    })
+    json!("never")
 }
 
 fn normalize_json_value(value: JsonValue) -> AppResult<JsonValue> {
@@ -621,7 +618,10 @@ mod tests {
         assert_eq!(config.server.port, None);
         assert_eq!(
             config.workspace.root,
-            env::temp_dir().join("concerto_workspaces")
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".concerto").join("workspaces"))
+                .unwrap_or_else(|| env::temp_dir().join("concerto_workspaces"))
         );
         assert_eq!(config.codex.thread_sandbox, "workspace-write");
         assert!(config.codex.turn_sandbox_policy.is_none());

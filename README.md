@@ -57,7 +57,7 @@ Concerto 本身仍然是 scheduler/runner，不在 orchestrator 里硬编码业�
 
 Concerto v1 仍然面向受信环境，但默认值已收敛到更保守的 safer defaults：
 
-- `approval_policy` 默认拒绝 sandbox/rules/mcp elicitations 审批
+- `approval_policy` 默认 `never`，不会等待交互式审批
 - `thread_sandbox` 默认 `workspace-write`
 - `turn_sandbox_policy` 默认按 issue workspace 动态生成 `workspaceWrite`
 - 真正的用户输入请求立即失败，避免会话无限挂起
@@ -93,7 +93,7 @@ tracker:
 polling:
   interval_ms: 30000
 workspace:
-  root: /tmp/concerto_workspaces
+  root: ~/.concerto/workspaces
 agent:
   max_concurrent_agents: 4
   max_turns: 20
@@ -106,7 +106,7 @@ codex:
 
 默认情况下：
 
-- `codex.approval_policy` 会使用 safer reject policy
+- `codex.approval_policy` 会使用 `never`
 - `codex.thread_sandbox` 会使用 `workspace-write`
 - `codex.turn_sandbox_policy` 会按 workspace 自动生成
 - 当配置 `worker.ssh_hosts` 时，issue 只会在这些 SSH host 上调度，不会回落本地

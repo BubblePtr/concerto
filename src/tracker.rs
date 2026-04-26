@@ -4,7 +4,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{
+    Client,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -74,7 +77,11 @@ impl LinearTrackerClient {
         let response = self
             .http
             .post(&self.config.endpoint)
-            .bearer_auth(token)
+            .header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&token)
+                    .map_err(|error| AppError::LinearApiRequest(error.to_string()))?,
+            )
             .json(&json!({
                 "query": query,
                 "variables": variables,
