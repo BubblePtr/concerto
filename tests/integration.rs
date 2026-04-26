@@ -7,7 +7,12 @@ use std::{
     time::Duration,
 };
 
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::HeaderMap,
+    routing::post,
+};
 use common::{SequencedTracker, sample_issue};
 use concerto::{
     agent::{AgentRunner, AttemptTarget},
@@ -819,6 +824,37 @@ async fn linear_tracker_graphql_preserves_top_level_errors_for_tool_calls() {
 }
 
 #[tokio::test]
+async fn linear_tracker_sends_raw_authorization_token() {
+    let auth_headers = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/", post(linear_auth_header_handler))
+        .with_state(auth_headers.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = LinearTrackerClient::new(TrackerConfig {
+        kind: "linear".to_string(),
+        endpoint: format!("http://{addr}/"),
+        api_key: Some("token".to_string()),
+        project_slug: Some("demo".to_string()),
+        assignee: None,
+        active_states: vec!["Todo".to_string()],
+        terminal_states: vec!["Done".to_string()],
+    })
+    .unwrap();
+
+    let issues = client.fetch_candidate_issues().await.unwrap();
+    assert_eq!(issues.len(), 1);
+
+    let auth_headers = auth_headers.lock().await;
+    assert_eq!(auth_headers.as_slice(), ["token"]);
+}
+
+#[tokio::test]
 async fn linear_tracker_create_comment_and_update_issue_state_succeed() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
@@ -1169,6 +1205,27 @@ async fn linear_errors_handler(
     state.requests.lock().await.push(payload);
     Json(json!({
         "errors": [{ "message": "boom" }]
+    }))
+}
+
+async fn linear_auth_header_handler(
+    State(auth_headers): State<Arc<Mutex<Vec<String>>>>,
+    headers: HeaderMap,
+    Json(_payload): Json<Value>,
+) -> Json<Value> {
+    let value = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    auth_headers.lock().await.push(value);
+    Json(json!({
+        "data": {
+            "issues": {
+                "nodes": [linear_issue("1", "ABC-1", "Todo")],
+                "pageInfo": { "hasNextPage": false, "endCursor": null }
+            }
+        }
     }))
 }
 

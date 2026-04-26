@@ -18,7 +18,7 @@ tracker:
 polling:
   interval_ms: 30000
 workspace:
-  root: /tmp/concerto_workspaces
+  root: ~/.concerto/workspaces
 worker:
   ssh_hosts:
     - worker-01:2222
@@ -34,11 +34,7 @@ agent:
   max_turns: 20
 codex:
   command: codex app-server
-  approval_policy:
-    reject:
-      sandbox_approval: true
-      rules: true
-      mcp_elicitations: true
+  approval_policy: never
   thread_sandbox: workspace-write
   turn_timeout_ms: 3600000
   stall_timeout_ms: 300000
