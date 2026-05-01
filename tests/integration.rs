@@ -7,12 +7,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    Json, Router,
-    extract::State,
-    http::HeaderMap,
-    routing::post,
-};
+use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use common::{SequencedTracker, sample_issue};
 use concerto::{
     agent::{AgentRunner, AttemptTarget},

@@ -1,0 +1,62 @@
+reviews:
+  path_instructions:
+    - path: "src/**/*.rs"
+      instructions: |
+        检查本次改动是否违反 CLAUDE.md 的硬约束，尤其是：
+        - orchestrator 不应硬编码 Linear 业务状态推进、评论或 PR/land 流程。
+        - workspace path 校验不得弱化，agent cwd 必须保持在 per-issue workspace。
+        - 配置了 worker.ssh_hosts 时不得静默回落本地执行。
+        - item/tool/requestUserInput 不得变成等待人工输入的挂起流程。
+        - hook 仍按受信 WORKFLOW.md 配置处理；不要引入未记录的插件系统。
+        同时检查是否引入被禁止的架构依赖：持久数据库、外部队列、通用 workflow engine、独立 SPA 前端、绕过 TrackerClient 的散落 Linear API 调用。
+        如果核心模块语义变化，确认 docs/ARCHITECTURE.md 是否需要同步更新；如果新增重要决策、协议语义或外部依赖路径，确认是否需要新增或更新 docs/decisions/ ADR。
+    - path: "Cargo.toml"
+      instructions: |
+        检查新增依赖是否违反 CLAUDE.md 的硬约束。重点报告：
+        - 持久数据库、外部队列、通用 workflow engine。
+        - 独立 SPA/前端构建链路依赖。
+        - 绕开现有 Rust/Tokio/axum/tracing/serde 架构的重型抽象。
+        依赖新增如果改变技术选型或运行边界，确认是否需要更新 docs/ARCHITECTURE.md 和新增 ADR。
+    - path: "Cargo.lock"
+      instructions: |
+        如果 Cargo.lock 变化，结合 Cargo.toml 检查是否引入 CLAUDE.md 禁止的依赖类型。不要只因为 lockfile 变化报告问题；重点追踪实际新增依赖和传递依赖风险。
+    - path: "WORKFLOW*.md"
+      instructions: |
+        检查 workflow 配置和 prompt 是否仍符合 CLAUDE.md 的硬约束：
+        - approval_policy 默认语义不要退回旧 object-form reject。
+        - Human Review 应保持人工 handoff 语义，不应被放进默认 active states。
+        - linear_graphql 的使用说明应限定为 Linear GraphQL。
+        - SSH worker 配置说明不得暗示可本地回落。
+        如果 workflow 行为变化，确认 docs/ARCHITECTURE.md 和相关 ADR 是否需要同步。
+    - path: "README.md"
+      instructions: |
+        检查 README 是否保持入口文档定位，不要重新复制大量架构细节。技术细节应指向 docs/ARCHITECTURE.md 或 docs/decisions/。
+        检查本文件中所有内部链接（docs/、SPEC.md、WORKFLOW.example.md 等）是否指向实际存在的文件，报告 broken link。
+    - path: "CLAUDE.md"
+      instructions: |
+        检查硬约束是否与当前代码、docs/ARCHITECTURE.md 和 ADR 一致。
+        如果 CLAUDE.md 的硬约束有调整，检查 .coderabbit.yaml 的 path_instructions 是否同步。
+        检查本文件中所有内部链接（docs/、SPEC.md、WORKFLOW.example.md 等）是否指向实际存在的文件，报告 broken link。
+    - path: "docs/ARCHITECTURE.md"
+      instructions: |
+        检查架构说明是否与 src/、README.md、WORKFLOW.example.md 和 SPEC.md 的当前行为一致，尤其是状态流、retry、workspace、Codex 协议、SSH worker 和 Linear 鉴权语义。
+        如果核心模块文件变更但本文未更新，评估是否已过时。
+        检查本文件中所有内部链接（docs/、decisions/、SPEC.md、WORKFLOW.example.md 等）是否指向实际存在的文件，报告 broken link。
+    - path: "docs/decisions/*.md"
+      instructions: |
+        检查 ADR 是否使用固定格式：
+        ---
+        date: YYYY-MM-DD
+        status: accepted | superseded | deprecated
+        tracks: [模块名]
+        ---
+        ## 背景
+        ## 决策
+        ## 放弃的方案
+        ## 后果
+        如果新增重要决策或接口变更没有 ADR，报告文档新鲜度问题。
+        检查本文件中所有内部链接（docs/、SPEC.md、WORKFLOW.example.md 等）是否指向实际存在的文件，报告 broken link。
+    - path: ".coderabbit.yaml"
+      instructions: |
+        检查 path_instructions 是否覆盖 CLAUDE.md 的硬约束、文档新鲜度和死链检查三类要求。
+        如果 CLAUDE.md、docs/ARCHITECTURE.md 或 ADR 路径变化，确认本配置同步更新。

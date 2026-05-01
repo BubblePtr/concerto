@@ -360,22 +360,11 @@ fn absolutize(path: &Path) -> AppResult<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        env, fs,
-        os::unix::fs::PermissionsExt,
-        path::PathBuf,
-        sync::{Mutex, OnceLock},
-        time::Duration,
-    };
+    use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+
+    use crate::test_env;
 
     use super::*;
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     #[test]
     fn sanitizes_workspace_key() {
@@ -562,7 +551,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn cleanup_remote_reports_probe_failures() {
-        let _guard = env_lock();
+        let _guard = test_env::env_lock();
         let temp = tempfile::tempdir().unwrap();
         let fake_ssh = temp.path().join("ssh");
         let previous_path = env::var("PATH").ok();
