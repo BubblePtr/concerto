@@ -104,20 +104,11 @@ fn map_spawn_error(error: std::io::Error) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        env, fs,
-        os::unix::fs::PermissionsExt,
-        sync::{Mutex, OnceLock},
-    };
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    use crate::test_env;
 
     use super::*;
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     #[test]
     fn parses_host_port_targets() {
@@ -158,7 +149,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn run_returns_error_when_ssh_is_missing() {
-        let _guard = env_lock();
+        let _guard = test_env::env_lock();
         let previous_path = env::var("PATH").ok();
         unsafe {
             env::set_var("PATH", "/definitely/missing");
@@ -176,7 +167,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn start_port_uses_host_port_and_remote_shell() {
-        let _guard = env_lock();
+        let _guard = test_env::env_lock();
         let temp = tempfile::tempdir().unwrap();
         let trace_file = temp.path().join("ssh.trace");
         let fake_ssh = temp.path().join("ssh");
